@@ -69,6 +69,7 @@ import dev.showcode.core.PickupPointGroup
 import dev.showcode.core.SyncPerf
 import dev.showcode.core.shouldShowBackgroundNote
 import dev.showcode.core.account.AccountState
+import dev.showcode.core.account.displaySyncResult
 import dev.showcode.core.account.Platform
 import dev.showcode.core.account.SmsChannelInput
 import dev.showcode.core.account.SyncProgress
@@ -518,7 +519,8 @@ fun ShowCodeRoot() {
             updated += result.updated
             skipped += result.skippedHistory + result.skippedNoTracking +
                 result.skippedNoPoint + result.skippedNoCode
-            lines += "${account.platform.label}：${syncSuccessMessage(result)}"
+            val partial = result.detailsFailed > 0 || result.fallbackCount > 0
+            lines += "${account.platform.label}：${displaySyncResult(syncSuccessMessage(result), partial)}"
             Slog.i(tag) {
                 "ok ${account.platform.id}: added=${result.added} updated=${result.updated}"
             }
@@ -530,7 +532,8 @@ fun ShowCodeRoot() {
             // 单账号保持既有文案；多账号才逐家列出来，不让失败被最后一条覆盖。
             tag == "AutoSync" && targets.size == 1 ->
                 if (single == "同步成功 · 没有新件") "刚刚同步 · 没有新件"
-                else "刚刚同步 · " + single.removePrefix("同步成功 · ")
+                else if (single.startsWith("同步成功 · ")) "刚刚同步 · " + single.removePrefix("同步成功 · ")
+                else single
             tag == "AutoSync" -> "刚刚同步 · $joined"
             else -> joined
         }
@@ -1171,7 +1174,10 @@ fun ShowCodeRoot() {
                                 manualSyncFailedSignal = manualSyncFailSignal,
                                 onManualSync = { refreshEverything() },
                                 onForceSync = { refreshEverything(force = true) },
-                                onRetryChannel = { id -> startManualSync(onlyAccountId = id) },
+                                onRetryChannel = { id ->
+                                    val pdd = accounts.any { it.id == id && it.platform == Platform.PDD }
+                                    startManualSync(force = pdd, onlyAccountId = id)
+                                },
                                 /* 演示态没有「管理这个点」：那会进真实的合并/别名流程。
                                    长按菜单在这一态直接不提供。 */
                                 onManagePoint = if (demo) {
@@ -1520,7 +1526,10 @@ fun ShowCodeRoot() {
                                         result == null -> fresh.firstOrNull { it.id == account.id }
                                             ?.lastSyncResult
                                             ?: "这次没同步上"
-                                        else -> syncSuccessMessage(result)
+                                        else -> displaySyncResult(
+                                            syncSuccessMessage(result),
+                                            partial = result.detailsFailed > 0 || result.fallbackCount > 0,
+                                        )
                                     }
                                 }
                             }

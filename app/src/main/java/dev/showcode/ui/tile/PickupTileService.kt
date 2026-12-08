@@ -13,6 +13,7 @@ import dev.showcode.R
 import dev.showcode.app
 import dev.showcode.core.TileAction
 import dev.showcode.core.TileReadout
+import dev.showcode.core.isPendingPickup
 import dev.showcode.core.tileReadout
 import dev.showcode.core.urgentCount
 
@@ -48,12 +49,13 @@ class PickupTileService : TileService() {
     }
 
     private fun readout(): TileReadout {
-        val parcels = applicationContext.app.repository.data.value.parcels
+        val repository = applicationContext.app.repository
+        val parcels = repository.data.value.parcels
         return tileReadout(
             notificationGranted = NotificationManagerCompat.getEnabledListenerPackages(this)
                 .contains(packageName),
-            pending = parcels.count { !it.picked },
-            urgent = urgentCount(parcels, System.currentTimeMillis()),
+            pending = parcels.count { it.isPendingPickup },
+            urgent = urgentCount(parcels, System.currentTimeMillis(), repository.thresholds.value),
         )
     }
 

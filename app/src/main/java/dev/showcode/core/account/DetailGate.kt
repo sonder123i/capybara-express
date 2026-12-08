@@ -1,7 +1,9 @@
 package dev.showcode.core.account
 
+import dev.showcode.core.CodeKind
 import dev.showcode.core.Parcel
 import dev.showcode.core.Stage
+import dev.showcode.core.pointKey
 
 /**
  * 一次刷新里，哪些单还值得再加载一遍详情页。
@@ -45,13 +47,24 @@ fun stageOfPrompt(prompt: String): Stage? = OrderStage.stageOf(prompt)?.takeUnle
 /** 列表未给出状态的旧到站件，可以按到站详情的更新间隔复核。 */
 internal fun needsPddStationRecheck(parcel: Parcel, now: Long, force: Boolean): Boolean =
     !parcel.picked && !parcel.retired && parcel.stage == Stage.AT_STATION &&
-        !parcel.trackingNo.isNullOrBlank() &&
+        (!parcel.trackingNo.isNullOrBlank() || (parcel.codeKind == CodeKind.PICKUP &&
+            parcel.code.isNotBlank() && parcel.pointKey.isNotBlank() && !parcel.orderSn.isNullOrBlank())) &&
         (force || parcel.lastSyncedAt == null || now - parcel.lastSyncedAt >= STATION_DETAIL_REUSE_MS)
 
-/** 同一订单的物流页可能只打开其中一个包裹，复核结果必须落到同运单的卡片上。 */
-internal fun acceptsPddStationRecheck(parcel: Parcel, detail: FetchedParcel): Boolean =
-    !detail.fromListFallback && detail.trackingNo.isNotBlank() && detail.trackingNo == parcel.trackingNo &&
-        (detail.stage == Stage.AT_STATION || (detail.stage == Stage.DONE && detail.explicitPickup))
+/** 有运单按运单匹配。缺运单的单包裹订单须同时对上真实取件码和点位。 */
+internal fun acceptsPddStationRecheck(parcel: Parcel, detail: FetchedParcel): Boolean {
+    if (detail.fromListFallback || detail.platform != Platform.PDD || parcel.accountId != detail.accountId ||
+        parcel.orderSn.isNullOrBlank() || parcel.orderSn != detail.orderSn) return false
+    if (detail.stage != Stage.AT_STATION && !(detail.stage == Stage.DONE && detail.explicitPickup)) return false
+    if (!parcel.trackingNo.isNullOrBlank()) return parcel.trackingNo == detail.trackingNo
+    return parcel.codeKind == CodeKind.PICKUP && detail.codeKind == CodeKind.PICKUP &&
+        parcel.code.isNotBlank() && parcel.code == detail.code && !detail.pointName.isNullOrBlank() &&
+        pointKey(detail.pointName) == parcel.pointKey
+}
+
+/** 页面标题通常早于轨迹渲染。带时刻且能识别的物流事件才算详情已加载。 */
+internal fun hasTimedPddTrace(text: String): Boolean =
+    TraceParser.decideStage(text, Platform.PDD).index != null
 
 internal data class PddStationRecheck(val orderSn: String, val parcels: List<Parcel>) {
     val cursor: Long get() = parcels.first().id
@@ -68,7 +81,9 @@ internal fun pddStationRechecks(
 ): List<PddStationRecheck> = knownByOrder.asSequence()
     .filter { (order, _) -> order !in excludedOrders }
     .mapNotNull { (order, parcels) ->
-        val eligible = parcels.filter { needsPddStationRecheck(it, now, force) }.sortedBy { it.id }
+        val eligible = parcels.filter {
+            (parcels.size == 1 || !it.trackingNo.isNullOrBlank()) && needsPddStationRecheck(it, now, force)
+        }.sortedBy { it.id }
         eligible.takeIf { it.isNotEmpty() }?.let { PddStationRecheck(order, it) }
     }
     .sortedWith(compareBy({ it.cursor <= afterId }, { it.cursor }))

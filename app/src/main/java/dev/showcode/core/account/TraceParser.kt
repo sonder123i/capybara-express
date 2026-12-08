@@ -293,7 +293,9 @@ object TraceParser {
             !goods?.title.isNullOrBlank()
         val pickupCodeAllowed = stage == Stage.AT_STATION && code.isNotBlank() &&
             kind != CodeKind.NONE
-        if (trackingNo.isBlank() && !inTransitAllowed && !pickupCodeAllowed) return null
+        val pickedWithCode = platform == Platform.PDD && explicit && !orderSn.isNullOrBlank() &&
+            kind == CodeKind.PICKUP && code.isNotBlank() && !pointName.isNullOrBlank()
+        if (trackingNo.isBlank() && !inTransitAllowed && !pickupCodeAllowed && !pickedWithCode) return null
 
         return FetchedParcel(
             platform = platform,

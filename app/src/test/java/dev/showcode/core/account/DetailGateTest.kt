@@ -6,6 +6,7 @@ import dev.showcode.core.Parcel
 import dev.showcode.core.PointKind
 import dev.showcode.core.Source
 import dev.showcode.core.Stage
+import dev.showcode.core.groupByPoint
 import dev.showcode.core.pointKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -55,12 +56,20 @@ class DetailGateTest {
         rows.associateBy { it.orderSn.orEmpty() }
 
     @Test
+    fun `拼多多物流页必须等到状态和时刻同时可读`() {
+        assertFalse(hasTimedPddTrace("已签收\n物流服务\n正在加载"))
+        assertFalse(hasTimedPddTrace("已签收\n物流服务\n订单创建：2026-11-18 19:53:23"))
+        assertTrue(hasTimedPddTrace("物流服务\n已签收\n2026-11-18 19:53:23\n您的快件已从【菜鸟驿站】取出。"))
+    }
+
+    @Test
     fun `拼多多旧到站件可复核 新鲜详情等下一轮`() {
         assertTrue(needsPddStationRecheck(parcel(lastSyncedAt = null), now, force = false))
         assertFalse(needsPddStationRecheck(parcel(), now, force = false))
         assertTrue(needsPddStationRecheck(parcel(), now, force = true))
         assertFalse(needsPddStationRecheck(parcel(picked = true), now, force = true))
-        assertFalse(needsPddStationRecheck(parcel(tracking = null), now, force = true))
+        assertTrue(needsPddStationRecheck(parcel(tracking = null), now, force = true))
+        assertFalse(needsPddStationRecheck(parcel(tracking = null).copy(codeKind = CodeKind.SUFFIX), now, force = true))
     }
 
     @Test
@@ -108,6 +117,33 @@ class DetailGateTest {
         assertFalse(acceptsPddStationRecheck(parcel(), detail.copy(trackingNo = "")))
         assertFalse(acceptsPddStationRecheck(parcel(), detail.copy(explicitPickup = false)))
         assertFalse(acceptsPddStationRecheck(parcel(), detail.copy(fromListFallback = true)))
+    }
+
+    @Test
+    fun `升级后复核多多驿站的历史取件码并移出待取分组`() {
+        val point = "示例大学多多驿站"
+        val old = parcel(tracking = null, lastSyncedAt = null).copy(pointName = point, pointKey = pointKey(point))
+        val detail = requireNotNull(TraceParser.parse(
+            Platform.PDD, "pdd", sn, "",
+            "取件码：5-2-7712\n已签收 2026-11-18 19:53:23 您的快件已从【示例大学多多驿站】取出。\n" +
+                "待取件 2026-11-16 10:01:30 快件已送达【示例大学多多驿站】。",
+            now,
+        ))
+        assertEquals(listOf(old), groupByPoint(listOf(old), now).single().items)
+        val target = pddStationRechecks(mapOf(sn to listOf(old)), emptySet(), 0, now, true, 1).single()
+        assertTrue(acceptsPddStationRecheck(target.parcels.single(), detail))
+        val action = planAccountSync(listOf(detail), listOf(old)).single() as AccountSyncAction.Update
+        assertEquals(old.id, action.id)
+        assertTrue(action.markPicked)
+        assertTrue(groupByPoint(listOf(old.copy(stage = action.stage, picked = action.markPicked)), now).isEmpty())
+
+        val sibling = old.copy(id = 2, code = "5-2-7713")
+        assertTrue(pddStationRechecks(mapOf(sn to listOf(old, sibling)), emptySet(), 0, now, true, 1).isEmpty())
+        assertTrue(planAccountSync(listOf(detail), listOf(old, sibling)).single() is AccountSyncAction.Skip)
+        assertTrue(planAccountSync(listOf(detail.copy(code = sibling.code)), listOf(old)).single() is AccountSyncAction.Skip)
+        assertTrue(planAccountSync(listOf(detail.copy(pointName = "其他多多驿站")), listOf(old)).single() is AccountSyncAction.Skip)
+        assertFalse(acceptsPddStationRecheck(old, detail.copy(accountId = "another-account")))
+        assertFalse(acceptsPddStationRecheck(old, detail.copy(codeKind = CodeKind.SUFFIX)))
     }
 
     @Test

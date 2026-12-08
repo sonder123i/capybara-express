@@ -306,7 +306,14 @@ fun planAccountSync(
         !row.trackingNo.isNullOrBlank() && row.trackingNo == item.trackingNo
     } ?: orderRows.singleOrNull { row ->
         /* 同一订单可以分多件。订单号只用来连接缺少运单号的一侧。 */
-        item.trackingNo.isBlank() || row.trackingNo.isNullOrBlank()
+        when {
+            item.trackingNo.isBlank() -> true
+            !row.trackingNo.isNullOrBlank() -> false
+            item.platform == Platform.PDD && row.stage == Stage.AT_STATION &&
+                row.codeKind == CodeKind.PICKUP && row.code.isNotBlank() && row.pointKey.isNotBlank() ->
+                orderRows.size == 1 && acceptsPddStationRecheck(row, item)
+            else -> true
+        }
     } ?: existing.singleOrNull { row ->
         /* 后五位（CodeKind.SUFFIX）只用于展示，**不**参与身份判定：
            只有老行自己也没有运单号（短信件）时，才允许用「码 + 点」把两路报道接上。
@@ -319,6 +326,11 @@ fun planAccountSync(
             item.code.isNotBlank() && key != null && row.code == item.code && row.pointKey == key
     }
 
+    if (item.platform == Platform.PDD && item.stage == Stage.DONE && matched != null &&
+        item.trackingNo.isBlank() &&
+        (orderRows.singleOrNull()?.id != matched.id || !acceptsPddStationRecheck(matched, item))) {
+        return@map AccountSyncAction.Skip(item, SkipReason.AMBIGUOUS_ORDER)
+    }
     if (matched != null) {
         if (matched.picked) {
             AccountSyncAction.Skip(item, SkipReason.ALREADY_PICKED)

@@ -49,4 +49,4 @@ fun tileReadout(notificationGranted: Boolean, pending: Int, urgent: Int): TileRe
 
 /** 待取件里算「急」的那些：临期 + 过期风险。安全的一档不算。 */
 fun urgentCount(parcels: List<Parcel>, now: Long, thresholds: UrgencyThresholds = UrgencyThresholds()): Int =
-    parcels.count { !it.picked && urgencyOf(it, now, thresholds) != Urgency.SAFE }
+    parcels.count { it.isPendingPickup && urgencyOf(it, now, thresholds) != Urgency.SAFE }

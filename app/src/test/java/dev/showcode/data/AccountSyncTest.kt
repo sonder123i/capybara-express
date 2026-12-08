@@ -170,12 +170,12 @@ class AccountSyncTest {
      */
     @Test
     fun noAttemptedDetailIsNotABatchFailure() {
-        assertFalse(detailBatchFailed(attempted = 0, parcels = 0, returns = 0))
+        assertFalse(detailBatchFailed(attempted = 0, parcels = 0, archived = 0))
         /* 单件也确实尝试过、且一件都没拼出来：算批次失败，不能退回「成功·没新件」。 */
-        assertTrue(detailBatchFailed(attempted = 1, parcels = 0, returns = 0))
-        assertTrue(detailBatchFailed(attempted = 3, parcels = 0, returns = 0))
-        assertFalse(detailBatchFailed(attempted = 3, parcels = 1, returns = 0))
-        assertFalse(detailBatchFailed(attempted = 3, parcels = 0, returns = 1))
+        assertTrue(detailBatchFailed(attempted = 1, parcels = 0, archived = 0))
+        assertTrue(detailBatchFailed(attempted = 3, parcels = 0, archived = 0))
+        assertFalse(detailBatchFailed(attempted = 3, parcels = 1, archived = 0))
+        assertFalse(detailBatchFailed(attempted = 3, parcels = 0, archived = 1))
     }
 
     @Test

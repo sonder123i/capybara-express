@@ -20,6 +20,7 @@ import dev.showcode.core.Urgency
 import dev.showcode.core.countdownOf
 import dev.showcode.core.deadlineOf
 import dev.showcode.core.nextCrossingAt
+import dev.showcode.core.isPendingPickup
 import dev.showcode.core.badgeOwnerId
 import dev.showcode.core.groupByPoint
 import dev.showcode.core.resolvePointKey
@@ -316,7 +317,7 @@ class PickupWidgetProvider : AppWidgetProvider() {
             val alarm = context.getSystemService(AlarmManager::class.java) ?: return
             val tick = tickPending(context)
             val countingDown = hasWidgets && data.parcels.any {
-                !it.picked && urgencyOf(it, now, thresholds) == Urgency.DUE_SOON
+                it.isPendingPickup && urgencyOf(it, now, thresholds) == Urgency.DUE_SOON
             }
             val crossing = if (hasWidgets) nextCrossingAt(data.parcels, now, thresholds) else null
             when {

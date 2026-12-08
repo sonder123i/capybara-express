@@ -808,7 +808,6 @@ private fun SyncRailRow(
         rail.running -> runningLabel
             ?.let { stringResource(R.string.sync_rail_running, it) }
             ?: stringResource(R.string.sync_rail_running_any)
-        showDigest && digest != null -> digestText(digest)
         /* 登录失效要单独说：这时候「重试」按钮是死路，用户得知道该去重新登录。 */
         rail.needsLoginLabels.isNotEmpty() -> stringResource(
             R.string.sync_rail_needs_login,
@@ -822,6 +821,7 @@ private fun SyncRailRow(
             R.string.sync_rail_pending,
             rail.incompleteLabels.joinToString("、"),
         )
+        showDigest && digest != null -> digestText(digest)
         rail.newestAt == null -> stringResource(R.string.sync_rail_never)
         else -> stringResource(
             R.string.sync_rail_channels,

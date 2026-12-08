@@ -23,6 +23,7 @@ import dev.showcode.core.account.SkipReason
 import dev.showcode.core.account.isAgedOutTransitRow
 import dev.showcode.core.account.isStaleTransitRow
 import dev.showcode.core.account.planAccountSync
+import dev.showcode.core.isPendingPickup
 import dev.showcode.core.DeepLinkLadder
 import dev.showcode.core.EntryPurpose
 import dev.showcode.core.ExistingParcel
@@ -222,7 +223,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         now = now,
         isXiaomi = Build.MANUFACTURER.equals("xiaomi", true) || Build.MANUFACTURER.equals("redmi", true),
         // 演示数据不落库，所以这里看到的必然是真件：没件可取时「很久没同步」是正常的。
-        hasUnpicked = _data.value.parcels.any { !it.picked },
+        hasUnpicked = _data.value.parcels.any { it.isPendingPickup },
     )
 
     /** 数据或阈值变化后通知外部常驻表面（桌面组件）。批 2 由 widget 注册。 */

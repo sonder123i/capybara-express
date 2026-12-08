@@ -108,7 +108,7 @@ fun nextCrossingAt(
     parcels: List<Parcel>,
     now: Long,
     thresholds: UrgencyThresholds = UrgencyThresholds(),
-): Long? = parcels.filterNot { it.picked }.mapNotNull { parcel ->
+): Long? = parcels.filter { it.isPendingPickup }.mapNotNull { parcel ->
     val deadline = deadlineOf(parcel, now) ?: return@mapNotNull null
     val window = when (parcel.pointKind) {
         PointKind.LOCKER -> thresholds.lockerDueSoonMs

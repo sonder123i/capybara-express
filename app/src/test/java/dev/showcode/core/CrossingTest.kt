@@ -36,6 +36,21 @@ class CrossingTest {
     )
 
     @Test
+    fun `待取数量和临期闹钟排除已签收 在途及退休件`() {
+        val now = at(15)
+        val dueSoon = locker(now, now + HOUR_MS)
+        val other = listOf(
+            dueSoon.copy(id = 2, stage = Stage.DONE),
+            dueSoon.copy(id = 3, stage = Stage.IN_TRANSIT),
+            dueSoon.copy(id = 4, retired = true),
+            dueSoon.copy(id = 5, pointKey = ""),
+        )
+        assertEquals(1, urgentCount(other + dueSoon, now))
+        assertEquals(listOf(dueSoon), groupByPoint(other + dueSoon, now).single().items)
+        assertNull(nextCrossingAt(other, now))
+    }
+
+    @Test
     fun `柜子还剩10小时 - 下一个跨界是4小时后进入临期`() {
         val now = at(15)
         assertEquals(now + 4 * HOUR_MS, nextCrossingAt(listOf(locker(now, now + 10 * HOUR_MS)), now))

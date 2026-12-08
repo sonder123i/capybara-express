@@ -101,6 +101,9 @@ const val SYNC_OK_PREFIX = "同步成功"
 
 fun isSuccessResult(result: String?): Boolean = result?.startsWith(SYNC_OK_PREFIX) == true
 
+internal fun displaySyncResult(result: String, partial: Boolean): String =
+    if (partial && isSuccessResult(result)) "部分同步" + result.removePrefix(SYNC_OK_PREFIX) else result
+
 /** 默认新鲜窗口：和自动同步的节流一致（15 分钟）。 */
 const val SYNC_FRESH_MS = 15 * MINUTE_MS
 private const val SMS_SYNC_FRESH_MS = 120 * MINUTE_MS
