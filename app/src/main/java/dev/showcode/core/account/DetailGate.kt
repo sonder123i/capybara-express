@@ -42,6 +42,17 @@ const val STATION_DETAIL_REUSE_MS = 15L * 60 * 1000
  */
 fun stageOfPrompt(prompt: String): Stage? = OrderStage.stageOf(prompt)?.takeUnless { it == Stage.DONE }
 
+/** 列表未给出状态的旧到站件，可以按到站详情的更新间隔复核。 */
+internal fun needsPddStationRecheck(parcel: Parcel, now: Long, force: Boolean): Boolean =
+    !parcel.picked && !parcel.retired && parcel.stage == Stage.AT_STATION &&
+        !parcel.trackingNo.isNullOrBlank() &&
+        (force || parcel.lastSyncedAt == null || now - parcel.lastSyncedAt >= STATION_DETAIL_REUSE_MS)
+
+/** 同一订单的物流页可能只打开其中一个包裹，复核结果必须落到同运单的卡片上。 */
+internal fun acceptsPddStationRecheck(parcel: Parcel, detail: FetchedParcel): Boolean =
+    !detail.fromListFallback && detail.trackingNo.isNotBlank() && detail.trackingNo == parcel.trackingNo &&
+        (detail.stage == Stage.AT_STATION || (detail.stage == Stage.DONE && detail.explicitPickup))
+
 /**
  * 这次还要不要为 [orderSn] 抓详情。
  *

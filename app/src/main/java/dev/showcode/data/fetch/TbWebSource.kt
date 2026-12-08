@@ -10,6 +10,8 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import dev.showcode.core.account.FailureKind
+import dev.showcode.core.account.Platform
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import dev.showcode.core.Slog
@@ -29,7 +31,7 @@ import kotlin.coroutines.resume
  * 它不伪造任何 mtop 签名/风控参数——签名由页面 JS 生成，我们只是把响应抄下来。
  * 用途只有一个：mtop 主接口改版/被风控/返回空时，仍能拿到订单列表。
  *
- * 只在 [TbFetcher.fetch] 主源失败或为空时调用；拿不到就返回 null，不抛。
+ * 只在 [TbFetcher.fetch] 主源失败或为空时调用；订单页明确跳转登录时报告失效。
  */
 internal object TbWebSource {
 
@@ -45,7 +47,11 @@ internal object TbWebSource {
         "https://m.taobao.com",
     )
 
-    suspend fun fetchOrders(activity: Activity, cookie: String): List<TbFetcher.Order>? =
+    suspend fun fetchOrders(
+        activity: Activity,
+        cookie: String,
+        onCookie: (String) -> Unit,
+    ): List<TbFetcher.Order>? =
         withContext(Dispatchers.Main) {
             if (cookie.isBlank()) return@withContext null
             val pages = Channel<String>(Channel.BUFFERED)
@@ -83,12 +89,21 @@ internal object TbWebSource {
                     if (captures.isNotEmpty() && now - quietSince >= 800) break
                     delay(200)
                 }
-                val orders = captures
-                    .mapNotNull { raw -> runCatching { TbFetcher.parseOrderResponse(raw) }.getOrNull() }
-                    .flatMap { it.orders }
-                    .distinctBy { it.id }
+                val parsed = captures.mapNotNull { raw ->
+                    runCatching { TbFetcher.parseOrderResponse(raw) }.getOrNull()
+                }
+                if (parsed.isEmpty()) {
+                    if (looksLikeLogin(evaluate(web, "location.href").orEmpty())) {
+                        throw FetchFailure("订单页要求重新登录", FailureKind.AUTH)
+                    }
+                    return@withContext null
+                }
+                val orders = parsed.flatMap { it.orders }.distinctBy { it.id }
                 Slog.safe(TAG, "captures=${captures.size} orders=${orders.size}")
-                orders.ifEmpty { null }
+                FetcherCookies.snapshot(HOSTS.reversed() + ORDERS, Platform.TB)?.let(onCookie)
+                orders
+            } catch (auth: FetchFailure) {
+                throw auth
             } catch (t: Throwable) {
                 if (t is kotlinx.coroutines.CancellationException) throw t
                 Slog.w(TAG, t) { "fetchOrders failed" }

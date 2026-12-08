@@ -11,6 +11,7 @@ import dev.showcode.core.account.FetchedParcel
 import dev.showcode.core.account.GoodsInfo
 import dev.showcode.core.account.OrderStage
 import dev.showcode.core.account.Platform
+import dev.showcode.core.account.Session
 import dev.showcode.core.account.StageMachine
 import dev.showcode.core.account.SyncPhase
 import dev.showcode.core.account.SyncProgress
@@ -66,6 +67,7 @@ object TbFetcher {
         neverSynced: Boolean = false,
         /** 这一轮走到哪一步：顶栏的「读取详情 2/8」就是它。 */
         onProgress: suspend (SyncProgress) -> Unit = {},
+        onCookie: (String) -> Unit = {},
         /** 最终条目里带码的到站件；上层可立即落库，不必等整批。 */
         onParcelReady: suspend (FetchedParcel) -> Unit = {},
         /** 分段耗时；null = 不打点。 */
@@ -76,9 +78,15 @@ object TbFetcher {
                 return@withContext FetchOutcome.Failure("Cookie 为空，需要重新登录", FailureKind.AUTH)
             }
             val activeKnown = known.values.count { !it.retired && !it.picked }
+            var currentCookie = cookie
+            val saveCookie: (String) -> Unit = { refreshed ->
+                currentCookie = Session.mergeRefresh(Platform.TB, currentCookie, refreshed)?.header()
+                    ?: currentCookie
+                onCookie(currentCookie)
+            }
             var listFailure: FetchFailure? = null
             var page: OrderPage? = try {
-                listOrders(cookie)
+                listOrders(cookie, saveCookie)
             } catch (f: FetchFailure) {
                 Slog.w(TAG, f) { "listOrders failed" }
                 listFailure = f
@@ -94,15 +102,18 @@ object TbFetcher {
                 (page == null || (page.orders.isEmpty() && (activeKnown > 0 || neverSynced)))
             ) {
                 perf?.mark("second_source_start")
-                val webOrders = (try {
-                    TbWebSource.fetchOrders(activity, cookie)
+                val webOrders = try {
+                    TbWebSource.fetchOrders(activity, currentCookie, saveCookie)
+                } catch (auth: FetchFailure) {
+                    if (page == null) listFailure = auth
+                    null
                 } catch (t: Throwable) {
                     t.rethrowIfCancellation()
                     Slog.w(TAG, t) { "second source failed" }
                     null
-                }).orEmpty()
-                perf?.mark("second_source_done", extra = "orders=${webOrders.size}")
-                if (webOrders.isNotEmpty()) {
+                }
+                perf?.mark("second_source_done", extra = "orders=${webOrders?.size ?: 0}")
+                if (webOrders != null) {
                     Slog.safe(TAG, "second-source orders=${webOrders.size}")
                     page = OrderPage(webOrders, ended = false)
                 }
@@ -111,6 +122,7 @@ object TbFetcher {
                 listFailure?.message ?: "订单列表请求失败，稍后再试",
                 listFailure?.kind ?: FailureKind.TRANSIENT,
             )
+            val detailCookie = currentCookie
             val orders = resolved.orders
             Slog.safe(TAG, "orders=${orders.size} ended=${resolved.ended}")
             perf?.mark("list_ready", extra = "orders=${orders.size} ended=${resolved.ended}")
@@ -176,7 +188,7 @@ object TbFetcher {
                 detailTargets.map { order ->
                     async(detailDispatcher) {
                         val attempt = try {
-                            val outcome = detail(cookie, accountId, order)
+                            val outcome = detail(detailCookie, accountId, order)
                             val parsed = outcome.parcel
                             if (parsed != null &&
                                 parsed.stage == Stage.AT_STATION &&
@@ -184,12 +196,10 @@ object TbFetcher {
                             ) {
                                 onParcelReady(parsed)
                             }
-                            Attempt(order, outcome, null)
-                        } catch (f: FetchFailure) {
-                            Attempt(order, null, f)
+                            Attempt(order, outcome)
                         } catch (t: Throwable) {
                             t.rethrowIfCancellation()
-                            Attempt(order, DetailOutcome(null, "exception:${t.message}", ""), null)
+                            Attempt(order, DetailOutcome(null, "exception:${t.message}", ""))
                         }
                         val at = done.incrementAndGet()
                         onProgress(SyncProgress(SyncPhase.DETAILS, at, detailTargets.size))
@@ -197,13 +207,6 @@ object TbFetcher {
                         attempt
                     }
                 }.awaitAll()
-            }
-            /* 详情页明确 401/403：整批按登录失效处理，不再把剩下的单当成普通失败。 */
-            val authFailure = attempts.firstNotNullOfOrNull { it.auth }
-            if (authFailure != null) {
-                return@withContext FetchOutcome.Failure(
-                    authFailure.message ?: "物流详情没拿到", authFailure.kind,
-                )
             }
             val byOrder = attempts.associateBy { it.order.id }
             val result = mutableListOf<FetchedParcel>()
@@ -265,11 +268,9 @@ object TbFetcher {
         val mailNo: String,
     )
 
-    /** 一单详情的结局。401/403 单独拎出来：它要让整批按登录失效处理。 */
     private data class Attempt(
         val order: Order,
-        val outcome: DetailOutcome?,
-        val auth: FetchFailure?,
+        val outcome: DetailOutcome,
     )
 
     private const val MAX_DETAILS = 16
@@ -326,11 +327,15 @@ object TbFetcher {
      * 这里会因去重得到同一份集合，且 ended 保持 false —— 此时上层不会提交 seen，
      * 不会误退休任何在途件（宁可留一张旧卡，不删一件真件）。
      */
-    private fun listOrders(cookie: String): OrderPage {
+    private fun listOrders(cookie: String, onCookie: (String) -> Unit): OrderPage {
         val merged = LinkedHashMap<String, Order>()
+        var currentCookie = cookie
         var ended = false
         for (page in 1..MAX_LIST_PAGES) {
-            val one = listOrdersPage(cookie, page)
+            val one = listOrdersPage(currentCookie, page) { refreshed ->
+                currentCookie = refreshed
+                onCookie(refreshed)
+            }
             one.orders.forEach { merged[it.id] = it }
             ended = one.ended || one.orders.isEmpty()
             if (ended) break
@@ -338,7 +343,7 @@ object TbFetcher {
         return OrderPage(merged.values.toList(), ended)
     }
 
-    private fun listOrdersPage(cookie: String, page: Int): OrderPage {
+    private fun listOrdersPage(cookie: String, page: Int, onCookie: (String) -> Unit): OrderPage {
         val data = JSONObject()
             .put("tabCode", "all")
             .put("page", page)
@@ -350,12 +355,10 @@ object TbFetcher {
             .put("ttid", "201200@taobao_h5_9.18.0")
             .put("requestIdentity", "#t#ip#h5")
             .toString()
-        val body = mtopCall(cookie, "mtop.taobao.order.queryboughtlistv2", "1.0", data)
+        val (body, refreshed) = mtopCall(cookie, "mtop.taobao.order.queryboughtlistv2", "1.0", data)
         Slog.i(TAG) { "boughtlist len=${body.length}" }
         if (body.isBlank()) throw FetchFailure("订单接口返回空响应，稍后再试", FailureKind.TRANSIENT)
-        /* 响应正文里带会话失效标记才是登录失效的硬证据；其余解析失败都归瞬时。 */
-        if (authSignal(body)) throw FetchFailure("登录已失效，需要重新登录", FailureKind.AUTH)
-        return parseOrderResponse(body)
+        return parseOrderResponse(body).also { onCookie(refreshed) }
     }
 
     /**
@@ -365,6 +368,14 @@ object TbFetcher {
     internal fun parseOrderResponse(body: String): OrderPage {
         val root = runCatching { JSONObject(jsonpBody(body)) }.getOrNull()
             ?: throw FetchFailure("订单接口返回不是 JSON（可能已改版）", FailureKind.TRANSIENT)
+        for (code in errorCodes(root)) {
+            if (isTaobaoSessionError(code)) {
+                throw FetchFailure("登录已失效，需要重新登录", FailureKind.AUTH)
+            }
+            if (code.startsWith("FAIL_SYS_TOKEN_")) {
+                throw FetchFailure("订单接口令牌暂时不可用，稍后再试", FailureKind.TRANSIENT)
+            }
+        }
         val dataObj = root.optJSONObject("data")
             ?: throw FetchFailure("订单接口返回结构不可识别（可能已改版）", FailureKind.TRANSIENT)
         val inner = runCatching { JSONObject(dataObj.optString("result")) }.getOrNull()
@@ -399,14 +410,38 @@ object TbFetcher {
         return OrderPage(out, orderListEnded(inner, out.size))
     }
 
+    private fun errorCodes(root: JSONObject): List<String> {
+        val codes = root.optJSONArray("ret") ?: return emptyList()
+        return List(codes.length()) { codes.optString(it).substringBefore("::").trim().uppercase() }
+    }
+
+    private fun tokenOf(cookie: String): String? =
+        Session.parse(cookie)["_m_h5_tk"]?.substringBefore('_')?.takeIf { it.isNotBlank() }
+
+    /** 已有令牌就直接读取订单。只有平台明确拒绝令牌时，才使用平台给的新令牌重试一次。 */
+    internal fun requestWithMtopToken(
+        cookie: String,
+        refresh: (String) -> String,
+        request: (String, String) -> Pair<String, String>,
+    ): Pair<String, String> {
+        val initial = if (tokenOf(cookie) == null) refresh(cookie) else cookie
+        val token = tokenOf(initial)
+            ?: throw FetchFailure("订单接口令牌暂时不可用，稍后再试", FailureKind.TRANSIENT)
+        val first = request(initial, token)
+        val codes = runCatching { errorCodes(JSONObject(jsonpBody(first.first))) }.getOrDefault(emptyList())
+        if (codes.any(::isTaobaoSessionError) || codes.none { it.startsWith("FAIL_SYS_TOKEN_") }) return first
+
+        val updated = if (tokenOf(first.second) != token && tokenOf(first.second) != null) first.second
+        else refresh(first.second)
+        val nextToken = tokenOf(updated)?.takeIf { it != token } ?: return first
+        return request(updated, nextToken)
+    }
+
     private fun detail(cookie: String, accountId: String, order: Order): DetailOutcome {
         val url = "https://pages-g.m.taobao.com/wow/z/app/mtb/logisticsV2/h5-detail" +
             "?x-ssr=true&bizOrderId=${URLEncoder.encode(order.id, "UTF-8")}"
         val (detailCode, html) = httpGet(url, cookie)
-        /* 401/403 是会话失效的硬证据；其它错误只算这一件详情失败，不拖垮整批。 */
-        if (detailCode == 401 || detailCode == 403) {
-            throw FetchFailure("物流详情 HTTP $detailCode", FailureKind.AUTH)
-        }
+        if (detailCode !in 200..299) return DetailOutcome(null, "http-$detailCode", "")
         Slog.i(TAG) { "detail html order=${Slog.mask(order.id)} len=${html.length}" }
         if (html.isBlank()) return DetailOutcome(null, "empty-html", "")
         val logistics = ssrLogistics(html)
@@ -532,7 +567,7 @@ object TbFetcher {
         return sb.toString()
     }
 
-    private fun mtopCall(cookie: String, api: String, version: String, dataRaw: String): String {
+    private fun mtopCall(cookie: String, api: String, version: String, dataRaw: String): Pair<String, String> {
         val base = "https://h5api.m.taobao.com/h5/$api/$version/"
         val headers = mapOf(
             "User-Agent" to UA,
@@ -542,34 +577,22 @@ object TbFetcher {
             "Accept-Language" to "zh-CN,zh;q=0.9",
             "Cookie" to cookie,
         )
-        var ck = cookie
-        runCatching {
-            val (_, body, setCookies) = httpRequest("$base?appKey=$APPKEY", headers)
-            val newTk = Regex("_m_h5_tk=([^;]+)").find(setCookies.joinToString("\n"))?.groupValues?.get(1)
-            val newEnc = Regex("_m_h5_tk_enc=([^;]+)").find(setCookies.joinToString("\n"))?.groupValues?.get(1)
-            if (!newTk.isNullOrBlank()) ck = ck.replace(Regex("_m_h5_tk=[^;]*"), "_m_h5_tk=$newTk")
-            if (!newEnc.isNullOrBlank()) ck = ck.replace(Regex("_m_h5_tk_enc=[^;]*"), "_m_h5_tk_enc=$newEnc")
+        return requestWithMtopToken(
+            cookie = cookie,
+            refresh = { current ->
+                val (code, _, setCookies) = httpRequest("$base?appKey=$APPKEY", headers + ("Cookie" to current))
+                if (code !in 200..299) throw FetchFailure("订单接口 HTTP $code", httpFailureKind(code))
+                updateTaobaoCookie(current, setCookies)
+            },
+        ) { current, token ->
+            val t = System.currentTimeMillis().toString()
+            val sign = md5("$token&$t&$APPKEY&$dataRaw")
+            val url = base + "?jsv=2.3.18&appKey=$APPKEY&t=$t&sign=$sign" +
+                "&type=jsonp&dataType=jsonp&data=" + URLEncoder.encode(dataRaw, "UTF-8")
+            val (code, responseBody, setCookies) = httpRequest(url, headers + ("Cookie" to current))
+            if (code !in 200..299) throw FetchFailure("订单接口 HTTP $code", httpFailureKind(code))
+            responseBody to updateTaobaoCookie(current, setCookies)
         }
-        val token = Regex("_m_h5_tk=([^;]+)").find(ck)?.groupValues?.get(1)?.substringBefore("_")
-            ?: throw FetchFailure("Cookie 里没有 mtop 令牌，稍后再试", FailureKind.TRANSIENT)
-        val t = System.currentTimeMillis().toString()
-        val sign = md5("$token&$t&$APPKEY&$dataRaw")
-        val url = base + "?jsv=2.3.18&appKey=$APPKEY&t=$t&sign=$sign" +
-            "&type=jsonp&dataType=jsonp&data=" + URLEncoder.encode(dataRaw, "UTF-8")
-        val (code, responseBody, _) = httpRequest(url, headers.toMutableMap().apply { put("Cookie", ck) })
-        if (code !in 200..299) throw FetchFailure("订单接口 HTTP $code", httpFailureKind(code))
-        return responseBody
-    }
-
-    /**
-     * 会话失效的响应形状：mtop 的会话错误码与登录页文案。
-     * 不按平台名判断，只看接口是否明确说「你这个会话不行」。
-     */
-    private fun authSignal(body: String): Boolean {
-        val b = body.lowercase()
-        return b.contains("session_expired") || b.contains("session_invalid") ||
-            b.contains("fail_sys_session") || b.contains("fail_sys_token") ||
-            b.contains("need_login") || b.contains("请登录") || b.contains("passport.")
     }
 
     private fun httpGet(url: String, cookie: String): Pair<Int, String> =
@@ -592,12 +615,20 @@ object TbFetcher {
             readTimeout = readTimeoutMs
             headers.forEach { (k, v) -> setRequestProperty(k, v) }
         }
-        val code = conn.responseCode
-        val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
-            ?.bufferedReader()?.use { it.readText() }.orEmpty()
-        val setCookies = conn.headerFields["Set-Cookie"].orEmpty()
-        conn.disconnect()
-        return Triple(code, body, setCookies)
+        try {
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)
+                ?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val setCookies = if (conn.url.host == URL(url).host) {
+                conn.headerFields.entries.firstOrNull { it.key.equals("Set-Cookie", ignoreCase = true) }
+                    ?.value.orEmpty()
+            } else {
+                emptyList()
+            }
+            return Triple(code, body, setCookies)
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun jsonpBody(body: String): String {

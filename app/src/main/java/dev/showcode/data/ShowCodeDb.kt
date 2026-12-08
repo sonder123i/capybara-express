@@ -98,7 +98,8 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
         // 不同运单必须各自成行。它们由 `parcel_tracking_dedupe` 按完整运单号去重。
         db.execSQL(
             "CREATE UNIQUE INDEX parcel_dedupe ON parcel(code, point_key)" +
-                " WHERE picked = 0 AND retired = 0 AND code <> '' AND code_kind <> 'SUFFIX'"
+                " WHERE picked = 0 AND retired = 0 AND code <> '' AND code_kind <> 'SUFFIX'" +
+                " AND (tracking_no IS NULL OR tracking_no = '')"
         )
         db.execSQL("CREATE INDEX parcel_point ON parcel(point_key, picked)")
         db.execSQL("CREATE INDEX parcel_lookup ON parcel(code, point_key, received_at DESC)")
@@ -108,6 +109,8 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
                 " WHERE picked = 0 AND retired = 0 AND tracking_no IS NOT NULL"
         )
         db.execSQL("CREATE INDEX parcel_account ON parcel(account_id, stage, picked)")
+        db.execSQL("CREATE INDEX parcel_account_order ON parcel(account_id, order_sn)")
+        db.execSQL("CREATE INDEX parcel_tracking_lookup ON parcel(tracking_no)")
         db.execSQL(
             """
             CREATE TABLE unrecognized (
@@ -215,7 +218,9 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
               state TEXT NOT NULL DEFAULT 'ACTIVE',
               created_at INTEGER NOT NULL,
               last_sync_at INTEGER,
-              last_sync_result TEXT
+              last_sync_result TEXT,
+              last_failure_at INTEGER,
+              last_sync_partial INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
@@ -301,6 +306,20 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
         if (oldVersion < 10) upgradeToV10(db)
         if (oldVersion < 11) upgradeToV11(db)
         if (oldVersion < 12) upgradeToV12(db)
+        if (oldVersion < 13) upgradeToV13(db)
+    }
+
+    private fun upgradeToV13(db: SQLiteDatabase) {
+        addColumnIfMissing(db, "bound_account", "last_failure_at", "INTEGER")
+        addColumnIfMissing(db, "bound_account", "last_sync_partial", "INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("DROP INDEX IF EXISTS parcel_dedupe")
+        db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS parcel_dedupe ON parcel(code, point_key)" +
+                " WHERE picked = 0 AND retired = 0 AND code <> '' AND code_kind <> 'SUFFIX'" +
+                " AND (tracking_no IS NULL OR tracking_no = '')"
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS parcel_account_order ON parcel(account_id, order_sn)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS parcel_tracking_lookup ON parcel(tracking_no)")
     }
 
     /**
@@ -583,8 +602,8 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
         return readableDatabase.rawQuery(
             "SELECT id, picked, picked_at, received_at, code, point_key, tracking_no, code_kind" +
                 " FROM parcel WHERE ${clauses.joinToString(" OR ")}" +
-                " ORDER BY picked ASC, received_at DESC LIMIT 8",
-            args.toTypedArray(),
+                " ORDER BY CASE WHEN tracking_no = ? THEN 0 ELSE 1 END, picked ASC, received_at DESC LIMIT 8",
+            (args + tracking).toTypedArray(),
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
@@ -605,10 +624,39 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
         }
     }
 
+    /** 读取单件合并需要的行，包含已取或退休的历史记录。 */
+    fun accountParcelCandidates(item: dev.showcode.core.account.FetchedParcel): List<Parcel> {
+        val clauses = mutableListOf<String>()
+        val args = mutableListOf<String>()
+        if (item.trackingNo.isNotBlank()) {
+            clauses += "tracking_no = ?"
+            args += item.trackingNo
+        }
+        item.orderSn?.takeIf { it.isNotBlank() }?.let { order ->
+            clauses += "(account_id = ? AND order_sn = ?)"
+            args += item.accountId
+            args += order
+        }
+        if (item.codeKind == CodeKind.PICKUP && item.code.isNotBlank()) {
+            clauses += "code = ?"
+            args += item.code
+        }
+        if (clauses.isEmpty()) return emptyList()
+        return readableDatabase.rawQuery(
+            "$PARCEL_SELECT WHERE ${clauses.joinToString(" OR ")} ORDER BY picked ASC, received_at DESC",
+            args.toTypedArray(),
+        ).use { cursor ->
+            buildList {
+                while (cursor.moveToNext()) add(cursor.toParcel())
+            }
+        }
+    }
+
     // ---------- 平台账号 ----------
 
     fun accounts(): List<BoundAccount> = readableDatabase.rawQuery(
-        "SELECT id, platform, label, secret, enabled, state, created_at, last_sync_at, last_sync_result" +
+        "SELECT id, platform, label, secret, enabled, state, created_at, last_sync_at, last_sync_result," +
+            " last_failure_at, last_sync_partial" +
             " FROM bound_account ORDER BY created_at DESC",
         null,
     ).use { c ->
@@ -626,6 +674,8 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
                         createdAt = c.getLong(6),
                         lastSyncAt = if (c.isNull(7)) null else c.getLong(7),
                         lastSyncResult = if (c.isNull(8)) null else c.getString(8),
+                        lastFailureAt = if (c.isNull(9)) null else c.getLong(9),
+                        lastSyncPartial = c.getInt(10) != 0,
                     )
                 )
             }
@@ -651,20 +701,21 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
                 } else {
                     putNull("last_sync_result")
                 }
+                if (account.lastFailureAt != null) put("last_failure_at", account.lastFailureAt)
+                put("last_sync_partial", if (account.lastSyncPartial) 1 else 0)
             },
             SQLiteDatabase.CONFLICT_REPLACE,
         )
     }
 
     /** 只换密文：抓取过程中平台刷新了 Cookie，不该顺带改状态或同步时间。 */
-    fun updateAccountSecret(id: String, secret: String) {
+    fun updateAccountSecret(id: String, previousSecret: String, secret: String): Boolean =
         writableDatabase.update(
             "bound_account",
             ContentValues().apply { put("secret", secret) },
-            "id = ?",
-            arrayOf(id),
-        )
-    }
+            "id = ? AND secret = ?",
+            arrayOf(id, previousSecret),
+        ) == 1
 
     fun updateAccountEnabled(id: String, enabled: Boolean) {
         writableDatabase.update(
@@ -675,42 +726,34 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
         )
     }
 
-    fun updateAccountState(id: String, state: AccountState, lastSyncAt: Long?, result: String?) {
+    fun updateAccountState(
+        id: String,
+        state: AccountState,
+        lastSyncAt: Long?,
+        result: String?,
+        failureAt: Long?,
+        partial: Boolean,
+    ) {
         writableDatabase.update(
             "bound_account",
             ContentValues().apply {
                 put("state", state.name)
                 if (lastSyncAt != null) put("last_sync_at", lastSyncAt) else putNull("last_sync_at")
                 if (result != null) put("last_sync_result", result) else putNull("last_sync_result")
+                if (failureAt != null) put("last_failure_at", failureAt) else putNull("last_failure_at")
+                put("last_sync_partial", if (partial) 1 else 0)
             },
-            "id = ?",
+            "id = ? AND enabled = 1",
             arrayOf(id),
         )
     }
 
+    fun isAccountEnabled(id: String): Boolean = readableDatabase.rawQuery(
+        "SELECT enabled FROM bound_account WHERE id = ?", arrayOf(id),
+    ).use { it.moveToFirst() && it.getInt(0) != 0 }
+
     fun deleteAccount(id: String) {
         writableDatabase.delete("bound_account", "id = ?", arrayOf(id))
-    }
-
-    /**
-     * 这条消息说的那件，库里现在是什么状态。
-     *
-     * **不带 `picked = 0` 过滤**——旧版带了，于是已取行对去重不可见，
-     * 刷新重放的旧短信每次都绕过它插一条新卡。优先取未取的那行：
-     * 同一码被复用后新旧并存时，要更新的是还活着的那件。
-     */
-    fun findParcelForUpdate(code: String, pointKey: String): ExistingParcel? = readableDatabase.rawQuery(
-        "SELECT id, picked, picked_at, received_at FROM parcel" +
-            " WHERE code = ? AND point_key = ? ORDER BY picked ASC, received_at DESC LIMIT 1",
-        arrayOf(code, pointKey),
-    ).use { c ->
-        if (!c.moveToFirst()) return@use null
-        ExistingParcel(
-            id = c.getLong(0),
-            picked = c.getInt(1) != 0,
-            pickedAt = if (c.isNull(2)) null else c.getLong(2),
-            receivedAt = c.getLong(3),
-        )
     }
 
     /**
@@ -720,9 +763,18 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
      */
     fun insertParcel(values: ContentValues): Long = writableDatabase.insert("parcel", null, values)
 
-    fun updateParcel(id: Long, values: ContentValues) {
-        writableDatabase.update("parcel", values, "id = ?", arrayOf(id.toString()))
-    }
+    fun insertParcelOrThrow(values: ContentValues): Long = writableDatabase.insertOrThrow("parcel", null, values)
+
+    fun updateParcel(id: Long, values: ContentValues): Boolean =
+        writableDatabase.update("parcel", values, "id = ?", arrayOf(id.toString())) == 1
+
+    fun parcel(id: Long): Parcel? = readableDatabase.rawQuery(
+        "$PARCEL_SELECT WHERE id = ?", arrayOf(id.toString()),
+    ).use { if (it.moveToFirst()) it.toParcel() else null }
+
+    fun parcelsForAccount(accountId: String): List<Parcel> = readableDatabase.rawQuery(
+        "$PARCEL_SELECT WHERE account_id = ?", arrayOf(accountId),
+    ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.toParcel()) } }
 
     // ---------- 未识别 ----------
 
@@ -1161,11 +1213,7 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
         .use { if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null }
 
     private fun SQLiteDatabase.queryAll(includeRetired: Boolean): Cursor = rawQuery(
-        "SELECT id, code, locker_no, carrier, point_key, point_name, point_kind, owner, source," +
-            " received_at, free_until_at, closes_at_minute, picked, picked_at, raw," +
-            " tracking_no, order_sn, account_id, stage, code_kind, last_synced_at," +
-            " goods_title, goods_image, goods_price, shop_name, ordered_at, retired" +
-            " FROM parcel" + (if (includeRetired) "" else " WHERE retired = 0") +
+        PARCEL_SELECT + (if (includeRetired) "" else " WHERE retired = 0") +
             " ORDER BY picked ASC, received_at DESC",
         null,
     )
@@ -1204,6 +1252,11 @@ class ShowCodeDb(context: Context) : SQLiteOpenHelper(context.applicationContext
 
     private companion object {
         const val NAME = "showcode.db"
-        const val VERSION = 12
+        const val VERSION = 13
+        const val PARCEL_SELECT =
+            "SELECT id, code, locker_no, carrier, point_key, point_name, point_kind, owner, source," +
+                " received_at, free_until_at, closes_at_minute, picked, picked_at, raw," +
+                " tracking_no, order_sn, account_id, stage, code_kind, last_synced_at," +
+                " goods_title, goods_image, goods_price, shop_name, ordered_at, retired FROM parcel"
     }
 }

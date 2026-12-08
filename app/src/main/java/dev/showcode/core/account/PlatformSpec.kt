@@ -85,23 +85,27 @@ data class Session(val values: Map<String, String>) {
          * 所以恢复会话时这几条必须无条件覆盖，其余风控/辅助键仍以 WebView 运行时值为准。
          */
         fun identityKeys(platform: Platform): Set<String> = when (platform) {
-            Platform.PDD -> setOf("PDDAccessToken", "pdd_user_id")
+            Platform.PDD -> setOf("PDDAccessToken", "pdd_user_id", "pdduid")
             Platform.TB -> setOf("cookie2", "unb", "cookie1")
             Platform.JD -> setOf("pt_key", "pt_pin")
         }
 
-        /**
-         * 把抓取过程中刷新出的 Cookie 合并进登录时保存的那份。
-         *
-         * 新值覆盖旧值，但旧集合里新结果没出现的键要保留——京东把会话拆在
-         * www / trade / wqs / api / plogin 多个 host 上，只回存其中一个会越抓越少，
-         * 最终退化成未登录。合并后是否仍有登录态由调用方用 [has] 判断。
-         */
-        fun merge(saved: String?, refreshed: String): Session {
-            val map = LinkedHashMap<String, String>()
-            map.putAll(parse(saved).values)
-            map.putAll(parse(refreshed).values)
-            return Session(map)
+        /** 核对账号标识，并保留平台分散在不同域名、这次未返回的 Cookie。 */
+        internal fun mergeRefresh(platform: Platform, saved: String, refreshed: String): Session? {
+            val old = parse(saved)
+            val incoming = parse(refreshed)
+            val oldOwner = old.owner(platform)
+            val newOwner = incoming.owner(platform)
+            if (oldOwner != null && newOwner != null && oldOwner != newOwner) return null
+
+            val merged = Session(old.values + incoming.values.filterValues { it.isNotBlank() })
+            return merged.takeIf { it.has(platform) && it.values != old.values }
         }
+    }
+
+    private fun owner(platform: Platform): String? = when (platform) {
+        Platform.PDD -> get("pdd_user_id") ?: get("pdduid")
+        Platform.TB -> get("unb")
+        Platform.JD -> get("pt_pin")
     }
 }

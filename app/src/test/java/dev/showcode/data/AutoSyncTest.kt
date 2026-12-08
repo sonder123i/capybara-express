@@ -10,7 +10,7 @@ import org.junit.Test
 /**
  * 前台静默同步的判据。四条红线：
  * 1. 15 分钟节流只认「成功过的章」；
- * 2. 本会话只跑一次；
+ * 2. 每个账号各看自己的成功与失败时间；
  * 3. 演示 / 无账号 / 已有同步 / 无网络都不跑；
  * 4. BROKEN（和用户停用的）账号不从自动流程里绕过去。
  */
@@ -21,6 +21,7 @@ class AutoSyncTest {
         state: AccountState = AccountState.ACTIVE,
         enabled: Boolean = true,
         lastSyncAt: Long? = null,
+        lastFailureAt: Long? = null,
     ) = BoundAccount(
         id = id,
         platform = Platform.of(id) ?: Platform.PDD,
@@ -30,6 +31,7 @@ class AutoSyncTest {
         state = state,
         createdAt = 0L,
         lastSyncAt = lastSyncAt,
+        lastFailureAt = lastFailureAt,
     )
 
     private fun decide(
@@ -37,37 +39,34 @@ class AutoSyncTest {
         accounts: List<BoundAccount> = listOf(account()),
         syncing: Boolean = false,
         online: Boolean = true,
-        lastSuccessAt: Long? = null,
-        alreadyRanThisSession: Boolean = false,
-        lastTransientFailureAt: Long? = null,
         now: Long = 100L * 60 * 1000,
     ) = decideAutoSync(
         demo = demo,
         accounts = accounts,
         syncing = syncing,
         online = online,
-        lastSuccessAt = lastSuccessAt,
         now = now,
-        alreadyRanThisSession = alreadyRanThisSession,
-        lastTransientFailureAt = lastTransientFailureAt,
     )
 
     @Test
     fun `距上次成功不足 15 分钟 - 跳过`() {
-        val skip = decide(lastSuccessAt = 100L * 60 * 1000 - 5L * 60 * 1000) as AutoSyncDecision.Skip
-        assertTrue(skip.reason.contains("15 分钟"))
+        assertTrue(decide(accounts = listOf(account(lastSyncAt = 95L * 60_000))) is AutoSyncDecision.Skip)
     }
 
     @Test
     fun `距上次成功超过 15 分钟 - 跑`() {
-        val run = decide(lastSuccessAt = 100L * 60 * 1000 - 20L * 60 * 1000)
+        val run = decide(accounts = listOf(account(lastSyncAt = 80L * 60_000)))
         assertTrue(run is AutoSyncDecision.Run)
     }
 
     @Test
-    fun `本会话已经跑过 - 连续切前后台不再跑`() {
-        val skip = decide(alreadyRanThisSession = true) as AutoSyncDecision.Skip
-        assertTrue(skip.reason.contains("本会话"))
+    fun `刚同步的平台和失败退避的平台不挡住另一个过期平台`() {
+        val run = decide(accounts = listOf(
+            account(id = "pdd", lastSyncAt = 95L * 60_000),
+            account(id = "tb", lastFailureAt = 95L * 60_000),
+            account(id = "jd", lastSyncAt = 70L * 60_000),
+        )) as AutoSyncDecision.Run
+        assertEquals(listOf("jd"), run.accounts.map { it.id })
     }
 
     @Test
@@ -115,15 +114,12 @@ class AutoSyncTest {
 
     @Test
     fun `上次瞬时失败不足 30 分钟 - 不重撞`() {
-        val skip = decide(
-            lastTransientFailureAt = 100L * 60 * 1000 - 10L * 60 * 1000,
-        ) as AutoSyncDecision.Skip
-        assertTrue(skip.reason.contains("临时失败"))
+        assertTrue(decide(accounts = listOf(account(lastFailureAt = 90L * 60_000))) is AutoSyncDecision.Skip)
     }
 
     @Test
     fun `上次瞬时失败超过 30 分钟 - 自动再试`() {
-        val run = decide(lastTransientFailureAt = 100L * 60 * 1000 - 40L * 60 * 1000)
+        val run = decide(accounts = listOf(account(lastFailureAt = 60L * 60_000)))
         assertTrue(run is AutoSyncDecision.Run)
     }
 

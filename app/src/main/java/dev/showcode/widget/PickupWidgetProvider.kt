@@ -13,7 +13,8 @@ import dev.showcode.MainActivity
 import dev.showcode.R
 import dev.showcode.app
 import dev.showcode.data.unrecognizedBadgeCount
-import dev.showcode.core.MINUTE_MS
+import dev.showcode.core.account.SmsChannelInput
+import dev.showcode.core.account.syncRailState
 import dev.showcode.core.PickupPointGroup
 import dev.showcode.core.Urgency
 import dev.showcode.core.countdownOf
@@ -62,7 +63,6 @@ class PickupWidgetProvider : AppWidgetProvider() {
 
         /** 倒计时的分钟级粒度。组件不是现场模式，不需要逐秒跳。 */
         private const val TICK_MS = 60_000L
-        private const val STALE_MS = 120 * MINUTE_MS
 
         /** frame 锁定：最多 2 节，多出来的收进「+N 个点」。 */
         private const val MAX_SECTIONS = 2
@@ -104,7 +104,14 @@ class PickupWidgetProvider : AppWidgetProvider() {
 
             // stale-freshness：陈旧的码比没有码更危险。还没读完库时不报——
             // 那时候已经有「正在读取…」在说了，两条互相矛盾的文案比一条都没有更糟。
-            val stale = data.loaded && (data.lastSyncAt == null || now - data.lastSyncAt > STALE_MS)
+            val rail = syncRailState(
+                accounts = data.accounts,
+                sms = SmsChannelInput(repository.hasSmsPermission(), data.lastSmsSyncAt, data.lastSyncFailed, data.syncing),
+                syncingAccountId = data.syncingAccountId,
+                progress = null,
+                now = now,
+            )
+            val stale = data.loaded && rail.incompleteLabels.isNotEmpty()
             views.setViewVisibility(R.id.widget_stale, if (stale) View.VISIBLE else View.GONE)
 
             val unrecognizedBadge = unrecognizedBadgeCount(data.unrecognized)
@@ -145,6 +152,10 @@ class PickupWidgetProvider : AppWidgetProvider() {
                 boundKey != null && boundGroup == null -> {
                     views.setViewVisibility(R.id.widget_bound_empty, View.VISIBLE)
                     views.setTextViewText(
+                        R.id.widget_bound_empty_text,
+                        context.getString(if (stale) R.string.home_empty_no_pending else R.string.widget_bound_empty),
+                    )
+                    views.setTextViewText(
                         R.id.widget_bound_empty_name,
                         prefs.widgetBindingName(widgetId) ?: boundKey,
                     )
@@ -167,7 +178,10 @@ class PickupWidgetProvider : AppWidgetProvider() {
                         }
                         row.setOnClickPendingIntent(
                             R.id.row_root,
-                            pending(context, widgetId, SLOT_SECTION_BASE + 1 + index, WidgetNav.ROUTE_ONSITE, boundGroup.key),
+                            pending(
+                                context, widgetId, SLOT_SECTION_BASE + 1 + index, WidgetNav.ROUTE_ONSITE, boundGroup.key,
+                                parcelId = parcel.id,
+                            ),
                         )
                         views.addView(R.id.widget_sections, row)
                     }
@@ -184,15 +198,22 @@ class PickupWidgetProvider : AppWidgetProvider() {
 
                 // 形态 A：未绑定且无数据。组件版的 empty-first-time，点进演示而不是空首页
                 groups.isEmpty() -> {
+                    val firstUse = rail.total == 0 && !repository.hasNotificationAccess() && data.monthlyPicked == 0
                     views.setViewVisibility(R.id.widget_empty, View.VISIBLE)
                     views.setTextViewText(
                         R.id.widget_empty_text,
-                        context.getString(R.string.widget_empty_line1) + "\n" + context.getString(R.string.widget_empty_line2),
+                        when {
+                            stale -> context.getString(R.string.home_empty_incomplete, rail.incompleteLabels.joinToString("、"))
+                            firstUse -> context.getString(R.string.widget_empty_line1) + "\n" +
+                                context.getString(R.string.widget_empty_line2)
+                            else -> context.getString(R.string.home_empty_no_pending)
+                        },
                     )
+                    views.setViewVisibility(R.id.widget_empty_cta, if (firstUse) View.VISIBLE else View.GONE)
                     views.setTextColor(R.id.widget_empty_cta, AccentInkInt)
                     views.setOnClickPendingIntent(
                         R.id.widget_empty,
-                        pending(context, widgetId, SLOT_EMPTY, WidgetNav.ROUTE_DEMO, null),
+                        pending(context, widgetId, SLOT_EMPTY, if (firstUse) WidgetNav.ROUTE_DEMO else WidgetNav.ROUTE_HOME, null),
                     )
                 }
 
@@ -259,11 +280,14 @@ class PickupWidgetProvider : AppWidgetProvider() {
             return section
         }
 
-        private fun pending(context: Context, widgetId: Int, slot: Int, route: String, pointKey: String?): PendingIntent {
+        private fun pending(
+            context: Context, widgetId: Int, slot: Int, route: String, pointKey: String?, parcelId: Long? = null,
+        ): PendingIntent {
             val intent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(WidgetNav.EXTRA_ROUTE, route)
                 if (pointKey != null) putExtra(WidgetNav.EXTRA_POINT_KEY, pointKey)
+                if (parcelId != null) putExtra(WidgetNav.EXTRA_PARCEL_ID, parcelId)
             }
             return PendingIntent.getActivity(
                 context,

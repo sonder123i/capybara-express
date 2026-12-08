@@ -49,9 +49,22 @@ internal fun isPddOrdersPage(url: String): Boolean {
         path == "orders.html"
 }
 
-/** 401/403 是「没登录/没权限」的硬证据；其余 4xx/5xx 先当可重试。 */
+/** 401 指向缺少身份验证；403 也可能是限流、风控或资源权限。 */
 internal fun httpFailureKind(code: Int): FailureKind =
-    if (code == 401 || code == 403) FailureKind.AUTH else FailureKind.TRANSIENT
+    if (code == 401) FailureKind.AUTH else FailureKind.TRANSIENT
+
+internal fun isTaobaoSessionError(code: String): Boolean = when (code) {
+    "FAIL_SYS_SESSION_EXPIRED", "FAIL_SYS_SESSION_EXPIRE", "FAIL_SYS_SESSION_INVALID",
+    "FAIL_SYS_NEED_LOGIN", "FAIL_SYS_USER_NOT_LOGIN", "SESSION_EXPIRED", "SESSION_INVALID",
+    "NEED_LOGIN" -> true
+    else -> false
+}
+
+/** Set-Cookie 的首段才是键值，Path 等属性不属于下次请求的 Cookie。 */
+internal fun updateTaobaoCookie(cookie: String, setCookies: List<String>): String {
+    val refreshed = setCookies.joinToString("; ") { it.substringBefore(';') }
+    return Session.mergeRefresh(Platform.TB, cookie, refreshed)?.header() ?: cookie
+}
 
 /**
  * 是不是京东自己的 host。

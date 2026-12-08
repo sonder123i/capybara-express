@@ -34,8 +34,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
@@ -155,7 +158,7 @@ import kotlin.math.sin
  * 这里出现的两种语义正好相反——FIRST_TIME 是「还没开始」，ALL_DONE 是「已经干完了」，
  * 后者是成就不是缺失，所以它是绿色的成功态。
  */
-enum class HomeEmpty { NONE, FIRST_TIME, ALL_DONE }
+enum class HomeEmpty { NONE, FIRST_TIME, ALL_DONE, NO_PENDING, INCOMPLETE }
 
 data class HomeUiState(
     val loaded: Boolean,
@@ -222,6 +225,7 @@ private val GOODS_ROW_HEIGHT = 52.dp
 @Composable
 fun HomeScreen(
     state: HomeUiState,
+    listState: LazyListState,
     now: Long,
     /** 与底栏同一个滚动意图：往下滚收起顶栏，往上滚展开。搜索开着时强制在场。 */
     headerMinimized: Boolean,
@@ -229,7 +233,7 @@ fun HomeScreen(
     /** 宣传片录制态：不出现任何权限/同步/收容提示，数据全部来自演示内存集。 */
     isDemo: Boolean = false,
     onExitDemo: () -> Unit = {},
-    onOpenPoint: (String) -> Unit,
+    onOpenPoint: (String, Long?) -> Unit,
     /** 在途项进详情。它没有取件点，只能按 parcel 打开展示。 */
     onOpenParcel: (Parcel) -> Unit = {},
     onOpenDemo: () -> Unit,
@@ -262,17 +266,16 @@ fun HomeScreen(
     mergeUndoName: String?,
     onUndoMerge: () -> Unit,
 ) {
-    /* 检索的三个状态留在这一屏，没有提到 Root：它是「此刻正在找东西」这种临时意图，
-       切去现场模式再回来还挂着搜索框，会让人以为屏上少掉的件被 App 藏起来了。 */
-    var searchOpen by remember { mutableStateOf(false) }
-    var query by remember { mutableStateOf("") }
-    var window by remember { mutableStateOf(SearchWindow.ALL) }
+    /* 首页切到子屏时会离开组合，导航层保留这份搜索状态，返回后继续找同一批件。 */
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var window by rememberSaveable { mutableStateOf(SearchWindow.ALL) }
     /* 同步轨道的明细默认收起：日常它只占一行，点开才看每家平台。 */
     var railExpanded by rememberSaveable { mutableStateOf(false) }
 
     // 只选了窗（没打字）也算在筛；光打开搜索框但什么都不选，列表保持原样。
-    val filtering = searchOpen && (query.isNotBlank() || window != SearchWindow.ALL)
-    val result = if (searchOpen) searchParcels(state.groups, state.pickedParcels, query, window, now) else null
+    val filtering = !isDemo && searchOpen && (query.isNotBlank() || window != SearchWindow.ALL)
+    val result = if (searchOpen && !isDemo) searchParcels(state.groups, state.pickedParcels, query, window, now) else null
     val shownGroups = result?.groups ?: state.groups
     val reducedMotion = rememberReducedMotion()
 
@@ -464,6 +467,7 @@ fun HomeScreen(
                     modifier = Modifier.matchParentSize(),
                 )
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = navBarClearance()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -504,7 +508,8 @@ fun HomeScreen(
                                         PointCard(
                                             group = group,
                                             now = now,
-                                            onClick = { onOpenPoint(group.key) },
+                                            onClick = { onOpenPoint(group.key, null) },
+                                            onOpenItem = { onOpenPoint(group.key, it.id) },
                                             onManage = onManagePoint?.let { manage -> { manage(group) } },
                                         )
                                     }
@@ -512,7 +517,8 @@ fun HomeScreen(
                                     PointCard(
                                         group = group,
                                         now = now,
-                                        onClick = { onOpenPoint(group.key) },
+                                        onClick = { onOpenPoint(group.key, null) },
+                                        onOpenItem = { onOpenPoint(group.key, it.id) },
                                         onManage = onManagePoint?.let { manage -> { manage(group) } },
                                     )
                                 }
@@ -532,6 +538,19 @@ fun HomeScreen(
                         // 空态与招揽横幅这些是「没人找东西时」的路；正在筛的时候它们是噪声。
                         if (!filtering && state.empty == HomeEmpty.ALL_DONE) {
                             item { AllDoneCard(monthlyPicked = state.monthlyPicked) }
+                        }
+                        if (!filtering && state.empty in listOf(HomeEmpty.NO_PENDING, HomeEmpty.INCOMPLETE)) {
+                            item {
+                                val incomplete = state.rail?.incompleteLabels.orEmpty()
+                                Text(
+                                    text = if (incomplete.isEmpty()) stringResource(R.string.home_empty_no_pending)
+                                    else stringResource(R.string.home_empty_incomplete, incomplete.joinToString("、")),
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                                    style = ShowCodeText.Body,
+                                    color = InkSecondary,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
                         }
 
                         if (filtering && shownGroups.isEmpty()) {
@@ -799,6 +818,10 @@ private fun SyncRailRow(
             R.string.sync_rail_failed,
             rail.failedLabels.joinToString("、"),
         )
+        rail.channels.any { it.state == ChannelState.PARTIAL } -> stringResource(
+            R.string.sync_rail_pending,
+            rail.incompleteLabels.joinToString("、"),
+        )
         rail.newestAt == null -> stringResource(R.string.sync_rail_never)
         else -> stringResource(
             R.string.sync_rail_channels,
@@ -807,7 +830,8 @@ private fun SyncRailRow(
             rail.total,
         )
     }
-    val warning = manualMessage == null && !rail.running && rail.failedLabels.isNotEmpty()
+    val warning = manualMessage == null && !rail.running &&
+        rail.channels.any { it.state == ChannelState.FAILED || it.state == ChannelState.PARTIAL }
 
     /* 收束脉冲：从「有通道在跑」变成「一个都没在跑」的那一下，四个点一起弹一下。
        它是「都回来了」的统一信号——不然同步结束只是某个弧悄悄消失。 */
@@ -1019,7 +1043,7 @@ private fun ChannelDot(state: ChannelState, pulse: Int = 0) {
         when (state) {
             ChannelState.FRESH -> Box(Modifier.size(6.dp).background(Ink, CircleShape))
             ChannelState.STALE -> Box(Modifier.size(6.dp).background(InkMuted, CircleShape))
-            ChannelState.FAILED -> Box(Modifier.size(6.dp).background(UrgencyDueSoon, CircleShape))
+            ChannelState.FAILED, ChannelState.PARTIAL -> Box(Modifier.size(6.dp).background(UrgencyDueSoon, CircleShape))
             ChannelState.OFF, ChannelState.NEVER ->
                 Box(Modifier.size(6.dp).border(1.dp, InkMuted, CircleShape))
             ChannelState.RUNNING -> RunningDot()
@@ -1090,6 +1114,7 @@ private fun channelStateWord(state: ChannelState): String = when (state) {
     ChannelState.STALE -> "已过期"
     ChannelState.RUNNING -> "同步中"
     ChannelState.FAILED -> "失败"
+    ChannelState.PARTIAL -> "部分同步"
     ChannelState.NEVER -> "还没成功过"
     ChannelState.OFF -> "未启用"
 }
@@ -1158,7 +1183,10 @@ private fun SearchRow(
                 }
             },
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             WindowChip(R.string.home_window_all, window == SearchWindow.ALL) { onWindow(SearchWindow.ALL) }
             WindowChip(R.string.home_window_urgent, window == SearchWindow.URGENT) { onWindow(SearchWindow.URGENT) }
             WindowChip(R.string.home_window_today, window == SearchWindow.TODAY) { onWindow(SearchWindow.TODAY) }
@@ -1177,7 +1205,7 @@ private fun WindowChip(@StringRes labelRes: Int, selected: Boolean, onClick: () 
                 color = if (selected) Ink else Hairline,
                 shape = ShowCodeShapes.Sm,
             )
-            .clickable(onClick = onClick)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 7.dp),
         style = ShowCodeText.Action,
         color = if (selected) Ink else InkMuted,
@@ -1267,6 +1295,7 @@ private fun PointCard(
     group: PickupPointGroup,
     now: Long,
     onClick: () -> Unit,
+    onOpenItem: ((Parcel) -> Unit)? = null,
     /* 示例卡不带管理入口：演示数据不落库，合并一个假取件点会造出一条真登记。 */
     onManage: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -1384,7 +1413,11 @@ private fun PointCard(
             Spacer(Modifier.height(8.dp))
             // 件数全列出来，不收「+N」：列表本身在 LazyColumn 里滚，卡片高一点不破布局。
             group.items.forEach { parcel ->
-                CardParcelRow(parcel = parcel, now = now)
+                CardParcelRow(
+                    parcel = parcel,
+                    now = now,
+                    onClick = onOpenItem?.let { open -> { open(parcel) } },
+                )
             }
         }
     }
@@ -1395,14 +1428,15 @@ private fun PointCard(
  * 取件码变得更大——不留空位，也不显示「--」。
  */
 @Composable
-private fun CardParcelRow(parcel: Parcel, now: Long) {
+private fun CardParcelRow(parcel: Parcel, now: Long, onClick: (() -> Unit)?) {
     val hasLocker = parcel.lockerNo != null
     val urgency = urgencyOf(parcel, now)
     val hasGoods = showsGoodsCard(parcel)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(if (hasGoods) GOODS_ROW_HEIGHT else CARD_ROW_HEIGHT),
+            .height(if (hasGoods) GOODS_ROW_HEIGHT else if (onClick != null) 48.dp else CARD_ROW_HEIGHT)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (hasGoods) {

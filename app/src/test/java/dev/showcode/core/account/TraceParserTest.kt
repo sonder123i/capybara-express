@@ -13,6 +13,25 @@ import org.junit.Test
 /** 真实轨迹的形态：状态在头、取件点在「已暂存至/已投递…在」后面、码/后五位各自出现。 */
 class TraceParserTest {
 
+    @Test
+    fun `拼多多最新签收轨迹确认从菜鸟驿站取出`() {
+        val item = parse(
+            """
+                已签收
+                订单编号：261118-12345678...0001
+                已签收 2026-11-18 19:53:23
+                您的快件已从【菜鸟-示例大学天工蓝菜鸟
+                驿站驿站】取出，如遇问题请联系代收点电话。
+                待取件 2026-11-16 10:01:30
+                快件已送达【菜鸟-示例大学天工蓝菜鸟驿站驿站】，请及时取件。
+                派件中 2026-11-16 07:42:41 正在派件。
+            """.trimIndent(),
+        )
+
+        assertEquals(Stage.DONE, item?.stage)
+        assertTrue(item?.explicitPickup == true)
+    }
+
     private fun parse(text: String, tracking: String = "465700000020382") = TraceParser.parse(
         platform = Platform.PDD,
         accountId = "pdd",

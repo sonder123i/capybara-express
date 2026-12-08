@@ -2,13 +2,18 @@ package dev.showcode.ui.onsite
 
 import dev.showcode.R
 import dev.showcode.core.CodeKind
+import dev.showcode.core.DeepLinkLadder
+import dev.showcode.core.EntryPurpose
+import dev.showcode.core.LaunchOutcome
 import dev.showcode.core.Owner
 import dev.showcode.core.Parcel
 import dev.showcode.core.PointKind
 import dev.showcode.core.Source
+import dev.showcode.core.account.Platform
+import dev.showcode.ui.trackingLookupFeedback
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class NoCodeActionsTest {
@@ -17,6 +22,7 @@ class NoCodeActionsTest {
         code: String,
         kind: CodeKind = CodeKind.PICKUP,
         tracking: String? = "79140000040095",
+        accountId: String? = null,
     ) = Parcel(
         id = 1,
         code = code,
@@ -34,43 +40,60 @@ class NoCodeActionsTest {
         pickedAt = null,
         raw = "",
         trackingNo = tracking,
+        accountId = accountId,
         codeKind = kind,
     )
 
     @Test
-    fun `后五位的件也出现这两个入口，复制的是完整运单号`() {
-        val text = trackingLookupText(parcel(code = "40095", kind = CodeKind.SUFFIX))
-        assertEquals("79140000040095", text)
+    fun `后五位的件可以打开原平台 复制的是完整运单号`() {
+        val lookup = pickupLookupFor(parcel(code = "40095", kind = CodeKind.SUFFIX, accountId = "pdd"))
+        assertEquals(PickupLookup(Platform.PDD, "79140000040095"), lookup)
     }
 
     @Test
-    fun `完全没有取件码的件也出现，复制的是完整运单号`() {
-        assertEquals(
-            "79140000040095",
-            trackingLookupText(parcel(code = "", kind = CodeKind.NONE)),
-        )
+    fun `只有运单号时仍可以复制 不会猜测平台`() {
+        val lookup = pickupLookupFor(parcel(code = "", kind = CodeKind.NONE, accountId = "unknown"))
+        assertEquals(PickupLookup(null, "79140000040095"), lookup)
     }
 
     @Test
     fun `真取件码的件保持干净`() {
-        assertNull(trackingLookupText(parcel(code = "6-5-15031", kind = CodeKind.PICKUP)))
+        assertNull(pickupLookupFor(parcel(code = "6-5-15031", accountId = "tb")))
     }
 
     @Test
-    fun `没有运单号时两个入口都不出现`() {
-        assertNull(trackingLookupText(parcel(code = "", kind = CodeKind.NONE, tracking = null)))
-        assertNull(trackingLookupText(parcel(code = "", kind = CodeKind.NONE, tracking = "  ")))
+    fun `没有运单号仍可查看知道来源的订单`() {
+        assertEquals(PickupLookup(Platform.JD, null), pickupLookupFor(parcel(code = "", tracking = null, accountId = "jd")))
+        assertNull(pickupLookupFor(parcel(code = "", tracking = "  ")))
     }
 
     @Test
-    fun `这一屏用到的文案 key 都存在`() {
-        val keys = listOf(
-            R.string.onsite_no_code_taobao_hint,
-            R.string.onsite_query_taobao,
-            R.string.onsite_copy_tracking,
-            R.string.onsite_tracking_copied,
-            R.string.onsite_query_taobao_fallback,
+    fun `三家平台的包裹都有待取或订单入口`() {
+        val packages = mapOf(
+            Platform.TB to DeepLinkLadder.TAOBAO,
+            Platform.PDD to DeepLinkLadder.PINDUODUO,
+            Platform.JD to DeepLinkLadder.JD,
         )
-        assertTrue(keys.all { it != 0 })
+        for ((platform, expectedPackage) in packages) {
+            val lookup = pickupLookupFor(parcel(code = "", tracking = null, accountId = platform.id))
+            val pkg = DeepLinkLadder.packageForPlatform(lookup?.platform?.id)
+            assertEquals(expectedPackage, pkg)
+            assertFalse(DeepLinkLadder.deepLinksFor(pkg, EntryPurpose.PENDING).isEmpty())
+        }
+    }
+
+    @Test
+    fun `演示的来源标识仅用于演示预览`() {
+        val example = parcel(code = "", tracking = null, accountId = "demo-tb")
+        assertEquals(PickupLookup(Platform.TB, null), pickupLookupFor(example, isDemo = true))
+        assertNull(pickupLookupFor(example))
+    }
+
+    @Test
+    fun `落到首页 未安装和被拦住分别给反馈`() {
+        assertNull(trackingLookupFeedback(LaunchOutcome.Opened))
+        assertEquals(R.string.onsite_lookup_opened_home, trackingLookupFeedback(LaunchOutcome.OpenedHome))
+        assertEquals(R.string.onsite_lookup_not_installed, trackingLookupFeedback(LaunchOutcome.NotInstalled))
+        assertEquals(R.string.onsite_lookup_blocked, trackingLookupFeedback(LaunchOutcome.Blocked))
     }
 }

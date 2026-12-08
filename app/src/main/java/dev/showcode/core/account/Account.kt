@@ -20,4 +20,6 @@ data class BoundAccount(
     val createdAt: Long,
     val lastSyncAt: Long? = null,
     val lastSyncResult: String? = null,
+    val lastFailureAt: Long? = null,
+    val lastSyncPartial: Boolean = false,
 )

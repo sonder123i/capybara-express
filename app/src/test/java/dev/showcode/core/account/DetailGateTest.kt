@@ -55,6 +55,34 @@ class DetailGateTest {
         rows.associateBy { it.orderSn.orEmpty() }
 
     @Test
+    fun `拼多多旧到站件可复核 新鲜详情等下一轮`() {
+        assertTrue(needsPddStationRecheck(parcel(lastSyncedAt = null), now, force = false))
+        assertFalse(needsPddStationRecheck(parcel(), now, force = false))
+        assertTrue(needsPddStationRecheck(parcel(), now, force = true))
+        assertFalse(needsPddStationRecheck(parcel(picked = true), now, force = true))
+        assertFalse(needsPddStationRecheck(parcel(tracking = null), now, force = true))
+    }
+
+    @Test
+    fun `拼多多复核只接受同运单的明确取出或到站`() {
+        val detail = requireNotNull(
+            TraceParser.parse(
+                Platform.PDD, "pdd", sn, "465700000020382",
+                "已签收 2026-11-18 19:53:23 您的快件已从【菜鸟驿站】取出，" +
+                    "待取件 2026-11-16 10:01:30 快件已送达【菜鸟驿站】，请及时取件。",
+                now,
+            ),
+        )
+
+        assertTrue(acceptsPddStationRecheck(parcel(), detail))
+        assertTrue(acceptsPddStationRecheck(parcel(), detail.copy(stage = Stage.AT_STATION, explicitPickup = false)))
+        assertFalse(acceptsPddStationRecheck(parcel(), detail.copy(trackingNo = "TRACK-SIBLING")))
+        assertFalse(acceptsPddStationRecheck(parcel(), detail.copy(trackingNo = "")))
+        assertFalse(acceptsPddStationRecheck(parcel(), detail.copy(explicitPickup = false)))
+        assertFalse(acceptsPddStationRecheck(parcel(), detail.copy(fromListFallback = true)))
+    }
+
+    @Test
     fun `库里没有这一单 - 必须抓详情`() {
         assertTrue(detailNeeded(sn, Stage.IN_TRANSIT, emptyMap(), now))
     }

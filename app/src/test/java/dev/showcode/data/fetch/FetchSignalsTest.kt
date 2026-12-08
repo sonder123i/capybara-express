@@ -41,9 +41,10 @@ class FetchSignalsTest {
     }
 
     @Test
-    fun `401 403 才是登录失效 - 其它状态码可重试`() {
+    fun `订单接口 401 指向登录失效 403 和限流可以重试`() {
         assertEquals(FailureKind.AUTH, httpFailureKind(401))
-        assertEquals(FailureKind.AUTH, httpFailureKind(403))
+        assertEquals(FailureKind.TRANSIENT, httpFailureKind(403))
+        assertEquals(FailureKind.TRANSIENT, httpFailureKind(429))
         assertEquals(FailureKind.TRANSIENT, httpFailureKind(500))
     }
 
@@ -69,7 +70,7 @@ class FetchSignalsTest {
             Session.identityKeys(Platform.TB),
         )
         assertEquals(
-            setOf("PDDAccessToken", "pdd_user_id"),
+            setOf("PDDAccessToken", "pdd_user_id", "pdduid"),
             Session.identityKeys(Platform.PDD),
         )
     }
@@ -108,6 +109,18 @@ class FetchSignalsTest {
         assertTrue(isJdHost("JD.COM"))
         assertFalse(isJdHost("eviljd.com"))
         assertFalse(isJdHost("jd.com.attacker.net"))
+    }
+
+    @Test
+    fun `淘宝从官方响应补上缺失的接口令牌 并保留账号凭据`() {
+        val header = updateTaobaoCookie(
+            "cookie2=original; unb=123",
+            listOf("_m_h5_tk=fresh_123; Path=/", "_m_h5_tk_enc=opaque==; HttpOnly"),
+        )
+        assertEquals("fresh_123", Session.parse(header)["_m_h5_tk"])
+        assertEquals("opaque==", Session.parse(header)["_m_h5_tk_enc"])
+        assertEquals("original", Session.parse(header)["cookie2"])
+        assertEquals(null, Session.parse(header)["Path"])
     }
 
     /** 初始链接合法不代表落地页合法：302 到第三方时 detail() 必须拒收。 */

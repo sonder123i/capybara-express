@@ -245,11 +245,35 @@ def main():
         "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL"
     )}
     check("迁移区的索引全部建出来了",
-          {"parcel_dedupe", "parcel_tracking_dedupe"} <= set(indexes),
+          {"parcel_dedupe", "parcel_tracking_dedupe", "parcel_tracking_lookup", "parcel_account_order"} <= set(indexes),
           sorted(indexes))
     dedupe_sql = (indexes.get("parcel_dedupe") or "").replace(" ", "")
     check("parcel_dedupe 的谓词带着 retired = 0（去掉它会让退休行挡住同码新件）",
           "retired=0" in dedupe_sql, dedupe_sql)
+
+    db.execute("SAVEPOINT split_parcels")
+    try:
+        insert = (
+            "INSERT INTO parcel (code,carrier,point_key,point_name,point_kind,owner,source,received_at,"
+            "picked,raw,tracking_no,order_sn,account_id) VALUES "
+            "('9-1-2000','快递','split-point','东门驿站','STATION','SELF','ACCOUNT',10,0,'样例',?, 'split-order','pdd')"
+        )
+        db.execute(insert, ("split-tracking-a",))
+        db.execute(insert, ("split-tracking-b",))
+        db.execute(insert, (None,))
+        try:
+            db.execute(insert, (None,))
+        except sqlite3.IntegrityError:
+            blocked_duplicate = True
+        else:
+            blocked_duplicate = False
+        check("同单同码的不同运单各自保留，未知运单的占位行仍去重",
+              blocked_duplicate and db.execute(
+                  "SELECT COUNT(*) FROM parcel WHERE order_sn = 'split-order'"
+              ).fetchone()[0] == 3)
+    finally:
+        db.execute("ROLLBACK TO split_parcels")
+        db.execute("RELEASE split_parcels")
 
     snapshot = db.execute("SELECT * FROM parcel ORDER BY id").fetchall()
     for name in baseline:

@@ -25,6 +25,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -37,6 +38,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -70,7 +72,6 @@ import dev.showcode.core.account.AccountState
 import dev.showcode.core.account.Platform
 import dev.showcode.core.account.SmsChannelInput
 import dev.showcode.core.account.SyncProgress
-import dev.showcode.core.account.SyncRailState
 import dev.showcode.core.account.isAgedOutTransit
 import dev.showcode.core.account.isReturnOrRefundTrace
 import dev.showcode.core.account.orderAccountsForRefresh
@@ -123,6 +124,7 @@ import dev.showcode.widget.PickupWidgetProvider
 import dev.showcode.widget.WidgetNav
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -207,6 +209,9 @@ fun ShowCodeRoot() {
     var pointName by rememberSaveable { mutableStateOf("") }
     var focusParcelId by rememberSaveable { mutableStateOf<Long?>(null) }
     var demo by rememberSaveable { mutableStateOf(false) }
+    val homeStateHolder = rememberSaveableStateHolder()
+    val pickupListState = rememberLazyListState()
+    val demoListState = if (demo) rememberLazyListState() else null
     /* 更新的状态住在 UpdateCenter：设置页与全局弹窗看的是同一份，离开设置页也不丢。 */
     val updateCenter = remember { dev.showcode.data.update.UpdateCenter.get(context) }
     val updateState by updateCenter.state.collectAsState()
@@ -236,7 +241,7 @@ fun ShowCodeRoot() {
     var accountReturn by rememberSaveable { mutableStateOf(Route.SETTINGS) }
     /* 账号列表是设置页的子屏；登录页是账号列表的子屏。账号列表读的是加密表，
        登录成功后必须重读一次，否则返回时还是「未绑定」。 */
-    var accounts by remember { mutableStateOf(repository.accounts.list()) }
+    val accounts = appData.accounts
     var loginPlatformId by rememberSaveable { mutableStateOf(Platform.PDD.id) }
     var accountSyncing by remember { mutableStateOf<String?>(null) }
     /** 正在同步的那个账号走到哪一步（读订单 / 第几件详情）。顶栏轨道用它说话。 */
@@ -246,6 +251,8 @@ fun ShowCodeRoot() {
     var accountSyncMessage by remember { mutableStateOf<String?>(null) }
     /** 正在跑的抓取。进入登录页前必须取消，否则它会和登录页抢同一个 CookieManager。 */
     var accountSyncJob by remember { mutableStateOf<Job?>(null) }
+    var autoSyncDelayJob by remember { mutableStateOf<Job?>(null) }
+    var openingAccountLogin by remember { mutableStateOf(false) }
     var parcelDetailId by rememberSaveable { mutableStateOf<Long?>(null) }
     val accountScope = rememberCoroutineScope()
     /** 正在出示哪一张。存 id 不存对象：码被删掉时那一屏必须跟着退回去，而不是展示一张已经不存在的码。 */
@@ -352,7 +359,6 @@ fun ShowCodeRoot() {
         if (route == Route.IDENTITY_ADD && installedApps.isEmpty()) {
             installedApps = repository.installedApps()
         }
-        if (route == Route.ACCOUNT_LIST && !demo) accounts = repository.accounts.list()
     }
 
     /* 每次进待取页都刷一遍收件箱。首页那颗「立即刷新」胶囊被拿掉的前提就是这一条——
@@ -360,7 +366,9 @@ fun ShowCodeRoot() {
        所以顶栏留一行小字报「上次同步到什么时候」。冷启动第一次组合就在 HOME，也算进入。
        演示模式不刷：那条路径一个字都不该落库。 */
     LaunchedEffect(route) {
-        if (route == Route.HOME && !demo) repository.refreshNow()
+        val lastSmsRead = repository.data.value.lastSmsSyncAt
+        val justRead = lastSmsRead?.let { System.currentTimeMillis() - it in 0 until 60_000L } == true
+        if (route == Route.HOME && !demo && !justRead) repository.refreshNow()
     }
 
     /* 启动后查一次更新。等首屏与启动动画落了地再问，避免和入场抢注意力；
@@ -442,10 +450,6 @@ fun ShowCodeRoot() {
 
     // 通知监听权只能在系统设置里给，回来时必须重新读一次，否则按钮会一直挂着
     val lifecycleOwner = LocalLifecycleOwner.current
-    /* 前台静默同步：一个进程只自动跑一次（节流与跳过判据见 data/AutoSync.kt）。
-       它不弹任何东西，也不改当前路由；失败的结局只落在账号卡的 lastSyncResult 上。 */
-    var autoSyncRan by remember { mutableStateOf(false) }
-
     suspend fun runAccountSync(
         targets: List<dev.showcode.core.account.BoundAccount>,
         tag: String,
@@ -454,22 +458,7 @@ fun ShowCodeRoot() {
     ): AccountSyncResult? {
         val perf = SyncPerf.begin(tag)
         perf.mark("sync_start", extra = "accounts=${targets.size}")
-        /* 先跑最可能有码的那家：只重排顺序，不增删账号、不改变任何数据判定。
-           读库失败就退回原顺序，调度问题绝不能挡住同步本身。 */
-        val ordered = try {
-            withContext(Dispatchers.IO) {
-                orderAccountsForRefresh(
-                    targets,
-                    repository.parcelsForAccountSync(),
-                    System.currentTimeMillis(),
-                )
-            }
-        } catch (cancel: kotlinx.coroutines.CancellationException) {
-            throw cancel
-        } catch (error: Exception) {
-            Slog.i(tag) { "order fallback: ${error.message}" }
-            targets
-        }
+        val ordered = orderAccountsForRefresh(targets, repository.data.value.parcels, System.currentTimeMillis())
         perf.mark(
             "order_ready",
             extra = ordered.joinToString(",") { it.platform.id },
@@ -515,12 +504,10 @@ fun ShowCodeRoot() {
             )
             accountSyncing = null
             accountProgress = null
-            /* 账号表在加密库里，读它也要下 IO；Compose 状态只在这里（主线程）改。 */
-            accounts = withContext(Dispatchers.IO) { repository.accounts.list() }
             if (result == null) {
                 /* 失败原因已经由 AccountSyncEngine 写进账号状态；这里只把它抬到状态行。
                    不弹窗、不置 ACTIVE、不推进 last_sync_at——那几条都在引擎里。 */
-                val reason = accounts.firstOrNull { it.id == account.id }?.lastSyncResult
+                val reason = repository.data.value.accounts.firstOrNull { it.id == account.id }?.lastSyncResult
                     ?: "这次没同步上"
                 lines += "${account.platform.label}：$reason"
                 Slog.i(tag) { "fail ${account.platform.id}: $reason" }
@@ -579,7 +566,7 @@ fun ShowCodeRoot() {
      * @param onlyAccountId 轨道上某一格的重试：只跑这一家，其余不动。
      */
     fun startManualSync(force: Boolean = false, onlyAccountId: String? = null) {
-        if (accountSyncing != null || manualSyncBusy) {
+        if (openingAccountLogin || accountSyncJob?.isActive == true) {
             Slog.i("ManualSync") { "ignore: 已有同步在跑" }
             return
         }
@@ -602,10 +589,7 @@ fun ShowCodeRoot() {
             null
         }
         accountSyncJob = accountScope.launch {
-            /* 账号表读取下 IO；没账号这条消息也在这里给，主线程不做 DB 读。 */
-            val all = withContext(Dispatchers.IO) {
-                repository.accounts.list().filter { it.enabled }
-            }
+            val all = repository.accounts.list().filter { it.enabled }
             val targets = onlyAccountId?.let { id -> all.filter { it.id == id } } ?: all
             if (targets.isEmpty()) {
                 manualSyncBusy = false
@@ -651,24 +635,21 @@ fun ShowCodeRoot() {
 
                 /* 等首屏画完再起同步。用户正在登录时不跑：抓取会清 CookieManager，
                    会把登录页刚拿到的会话一起清掉。 */
-                if (route != Route.ACCOUNT_LOGIN) {
-                    accountSyncJob = accountScope.launch {
+                if (route != Route.ACCOUNT_LOGIN && !openingAccountLogin && accountSyncJob?.isActive != true) {
+                    autoSyncDelayJob?.cancel()
+                    autoSyncDelayJob = accountScope.launch {
                         delay(AUTO_SYNC_DELAY_MS)
-                        /* 账号表读 DB/Keystore 之外的列，下 IO；判据本身仍是纯函数。 */
-                        val bound = withContext(Dispatchers.IO) { repository.accounts.list() }
-                        val lastSuccess = bound.mapNotNull { it.lastSyncAt }.maxOrNull()
+                        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@launch
+                        val bound = repository.accounts.list()
+                        if (route == Route.ACCOUNT_LOGIN || openingAccountLogin || accountSyncJob?.isActive == true) {
+                            return@launch
+                        }
                         val decision = decideAutoSync(
                             demo = demo,
                             accounts = bound,
                             syncing = accountSyncing != null || manualSyncBusy,
                             online = hasValidatedNetwork(context),
-                            lastSuccessAt = lastSuccess,
                             now = System.currentTimeMillis(),
-                            alreadyRanThisSession = autoSyncRan,
-                            /* 上次是瞬时失败？那半小时内不再自动重撞；
-                               手动刷新不走这条退避。 */
-                            lastTransientFailureAt = repository.prefs.lastTransientFailureAt
-                                .takeIf { it > 0 },
                         )
                         when (decision) {
                             is AutoSyncDecision.Skip -> {
@@ -677,12 +658,11 @@ fun ShowCodeRoot() {
                                 if (decision.offline) accountSyncMessage = "这次没联网，先没同步。"
                             }
                             is AutoSyncDecision.Run -> {
-                                autoSyncRan = true
                                 Slog.i("AutoSync") {
                                     "run: " + decision.accounts.joinToString { it.platform.id }
                                 }
                                 // 状态行已由 runAccountSync 按账号汇总，这里不再覆盖。
-                                runAccountSync(decision.accounts, "AutoSync")
+                                accountSyncJob = accountScope.launch { runAccountSync(decision.accounts, "AutoSync") }
                             }
                         }
                     }
@@ -742,10 +722,10 @@ fun ShowCodeRoot() {
         }
     }
 
-    fun openPoint(key: String, name: String) {
+    fun openPoint(key: String, name: String, parcelId: Long? = null) {
         pointKey = key
         pointName = name
-        focusParcelId = null
+        focusParcelId = parcelId
         route = Route.ONSITE
     }
 
@@ -807,7 +787,7 @@ fun ShowCodeRoot() {
             when (target) {
                 WidgetNav.ROUTE_ONSITE -> {
                     val key = WidgetNav.pointKeyOf(intent).orEmpty()
-                    openPoint(key, realGroups.firstOrNull { it.key == key }?.name.orEmpty())
+                    openPoint(key, realGroups.firstOrNull { it.key == key }?.name.orEmpty(), WidgetNav.parcelIdOf(intent))
                 }
                 WidgetNav.ROUTE_DEMO -> enterDemo()
                 WidgetNav.ROUTE_UNRECOGNIZED -> route = Route.UNRECOGNIZED
@@ -955,7 +935,7 @@ fun ShowCodeRoot() {
                 running = appData.syncing,
                 lastAdded = appData.lastSyncResult?.added ?: 0,
             ),
-            syncingAccountId = accountSyncing,
+            syncingAccountId = appData.syncingAccountId,
             progress = accountProgress,
             now = renderNow,
         )
@@ -986,13 +966,15 @@ fun ShowCodeRoot() {
             empty = when {
                 !appData.loaded -> HomeEmpty.NONE
                 realGroups.isNotEmpty() || realInTransit.isNotEmpty() -> HomeEmpty.NONE
-                appData.monthlyPicked > 0 -> HomeEmpty.ALL_DONE
-                else -> HomeEmpty.FIRST_TIME
+                !syncRail?.incompleteLabels.isNullOrEmpty() -> HomeEmpty.INCOMPLETE
+                syncRail != null && syncRail.total > 0 && appData.monthlyPicked > 0 -> HomeEmpty.ALL_DONE
+                appData.monthlyPicked == 0 && syncRail?.total == 0 && !notificationGranted -> HomeEmpty.FIRST_TIME
+                else -> HomeEmpty.NO_PENDING
             },
             monthlyPicked = appData.monthlyPicked,
             lastSyncAt = appData.lastSyncAt,
             syncing = appData.syncing,
-            lastSyncFailed = appData.lastSyncFailed,
+            lastSyncFailed = smsGranted && appData.lastSyncFailed,
             unrecognizedCount = unrecognizedBadgeCount(appData.unrecognized),
             /* 检索那句「你可能已经取过了」的依据。已取的件不进待取区，但检索仍要能回答
                「这串你今天已经取过了」——那是提示，不是一份已取列表。 */
@@ -1144,70 +1126,73 @@ fun ShowCodeRoot() {
             if (currentRoute == null) {
                 NavigationPages(state = navMotion) { page ->
                     when (page) {
-                        0 -> HomeScreen(
-                            state = homeState,
-                            now = renderNow,
-                            headerMinimized = barMinimized,
-                            sampleGroups = sampleGroups,
-                            isDemo = demo,
-                            onExitDemo = { exitDemo() },
-                            onOpenPoint = { key ->
-                                openPoint(key, activeGroups.firstOrNull { it.key == key }?.name.orEmpty())
-                            },
-                            onOpenParcel = { parcel ->
-                                parcelDetailReturn = Route.HOME
-                                parcelDetailId = parcel.id
-                                route = Route.PARCEL_DETAIL
-                            },
-                            onOpenDemo = { enterDemo() },
-                            showBackgroundNote = showBackgroundNote,
-                            onDismissBackgroundNote = {
-                                val at = appData.lastSyncAt ?: 0L
-                                backgroundNoteDismissedFor = at
-                                repository.prefs.backgroundNoteDismissedForSyncAt = at
-                            },
-                            onOpenSettings = { route = Route.SETTINGS },
-                            onOpenUnrecognized = { route = Route.UNRECOGNIZED },
-                            onManualImport = {
-                                manualPrefill = ""
-                                manualSourceBody = null
-                                manualReturn = Route.HOME
-                                route = Route.MANUAL_IMPORT
-                            },
-                            onDismissWidgetHint = { repository.prefs.widgetHintDismissed = true },
-                            onPinWidget = { requestPinWidget() },
-                            onOpenAccounts = {
-                                accountReturn = Route.HOME
-                                route = Route.ACCOUNT_LIST
-                            },
-                            onOpenNotificationSettings = { openNotificationSettings() },
-                            onRefresh = { if (!demo) refreshEverything() },
-                            accountsSyncing = accountSyncing != null || manualSyncBusy,
-                            manualSyncMessage = manualSyncMessage,
-                            manualSyncFailedSignal = manualSyncFailSignal,
-                            onManualSync = { refreshEverything() },
-                            onForceSync = { refreshEverything(force = true) },
-                            onRetryChannel = { id -> startManualSync(onlyAccountId = id) },
-                            /* 演示态没有「管理这个点」：那会进真实的合并/别名流程。
-                               长按菜单在这一态直接不提供。 */
-                            onManagePoint = if (demo) {
-                                null
-                            } else {
-                                { group ->
-                                    detailKey = group.key
-                                    route = Route.POINT_DETAIL
-                                }
-                            },
-                            onSuspectYes = { if (!demo) suspect?.let { openMergePreview(it.first, it.second) } },
-                            onSuspectNo = { if (!demo) suspect?.let { repository.dismissSuspect(it.dismissKeys) } },
-                            mergeUndoName = if (demo) null else lastMerge?.targetName,
-                            onUndoMerge = {
-                                if (!demo) {
-                                    lastMerge?.let { repository.undoMerge(it.aliasKey) }
-                                    lastMerge = null
-                                }
-                            },
-                        )
+                        0 -> homeStateHolder.SaveableStateProvider(if (demo) "demo-home" else "pickup-home") {
+                            HomeScreen(
+                                state = homeState,
+                                listState = demoListState ?: pickupListState,
+                                now = renderNow,
+                                headerMinimized = barMinimized,
+                                sampleGroups = sampleGroups,
+                                isDemo = demo,
+                                onExitDemo = { exitDemo() },
+                                onOpenPoint = { key, parcelId ->
+                                    openPoint(key, activeGroups.firstOrNull { it.key == key }?.name.orEmpty(), parcelId)
+                                },
+                                onOpenParcel = { parcel ->
+                                    parcelDetailReturn = Route.HOME
+                                    parcelDetailId = parcel.id
+                                    route = Route.PARCEL_DETAIL
+                                },
+                                onOpenDemo = { enterDemo() },
+                                showBackgroundNote = showBackgroundNote,
+                                onDismissBackgroundNote = {
+                                    val at = appData.lastSyncAt ?: 0L
+                                    backgroundNoteDismissedFor = at
+                                    repository.prefs.backgroundNoteDismissedForSyncAt = at
+                                },
+                                onOpenSettings = { route = Route.SETTINGS },
+                                onOpenUnrecognized = { route = Route.UNRECOGNIZED },
+                                onManualImport = {
+                                    manualPrefill = ""
+                                    manualSourceBody = null
+                                    manualReturn = Route.HOME
+                                    route = Route.MANUAL_IMPORT
+                                },
+                                onDismissWidgetHint = { repository.prefs.widgetHintDismissed = true },
+                                onPinWidget = { requestPinWidget() },
+                                onOpenAccounts = {
+                                    accountReturn = Route.HOME
+                                    route = Route.ACCOUNT_LIST
+                                },
+                                onOpenNotificationSettings = { openNotificationSettings() },
+                                onRefresh = { if (!demo) refreshEverything() },
+                                accountsSyncing = accountSyncing != null || manualSyncBusy,
+                                manualSyncMessage = manualSyncMessage,
+                                manualSyncFailedSignal = manualSyncFailSignal,
+                                onManualSync = { refreshEverything() },
+                                onForceSync = { refreshEverything(force = true) },
+                                onRetryChannel = { id -> startManualSync(onlyAccountId = id) },
+                                /* 演示态没有「管理这个点」：那会进真实的合并/别名流程。
+                                   长按菜单在这一态直接不提供。 */
+                                onManagePoint = if (demo) {
+                                    null
+                                } else {
+                                    { group ->
+                                        detailKey = group.key
+                                        route = Route.POINT_DETAIL
+                                    }
+                                },
+                                onSuspectYes = { if (!demo) suspect?.let { openMergePreview(it.first, it.second) } },
+                                onSuspectNo = { if (!demo) suspect?.let { repository.dismissSuspect(it.dismissKeys) } },
+                                mergeUndoName = if (demo) null else lastMerge?.targetName,
+                                onUndoMerge = {
+                                    if (!demo) {
+                                        lastMerge?.let { repository.undoMerge(it.aliasKey) }
+                                        lastMerge = null
+                                    }
+                                },
+                            )
+                        }
 
                         1 -> {
                             /* 进这一格先擦掉上一轮的结局：挂着上一张那句「没打开」回到列表，
@@ -1337,7 +1322,7 @@ fun ShowCodeRoot() {
                         val group = activeGroups.firstOrNull { it.key == pointKey }
                         OnsiteScreen(
                             pointKey = pointKey,
-                            pointName = pointName,
+                            pointName = group?.name ?: pointName,
                             pointKind = group?.kind,
                             items = group?.items.orEmpty(),
                             now = renderNow,
@@ -1364,14 +1349,10 @@ fun ShowCodeRoot() {
                                 if (demo) demoPicked.remove(parcel.id) else repository.undoPicked(parcel.id)
                             },
                             onOpenNextPoint = { stop -> openPoint(stop.key, stop.name) },
-                            onRefresh = { if (!demo) repository.refreshNow() },
-                            /* 只走淘宝自己：没装时不要落到浏览器兜底（那条 tbopen 深链会被
-                               Chrome 接住），而是让现场体给「已复制单号，去淘宝粘贴搜索」。 */
-                            onOpenTaobao = {
-                                if (demo) dev.showcode.core.LaunchOutcome.Opened
-                                else repository.openTaobaoLookup()
-                            },
+                            onRefresh = { if (!demo) refreshEverything() },
+                            onOpenPlatform = repository::openParcelLookup,
                             onOpenParcelDetail = { parcel ->
+                                focusParcelId = parcel.id
                                 parcelDetailReturn = Route.ONSITE
                                 parcelDetailId = parcel.id
                                 route = Route.PARCEL_DETAIL
@@ -1482,53 +1463,64 @@ fun ShowCodeRoot() {
                         accounts = if (demo) demoAccounts else accounts,
                         onBack = { route = accountReturn },
                         onLogin = { platform ->
-                            if (!demo) {
-                                /* 进入登录路由先停掉正在跑的抓取：它清理 Cookie 的时机
-                                   不能落在用户刚拿到登录会话之后。 */
-                                accountSyncJob?.cancel()
-                                accountSyncJob = null
-                                accountSyncing = null
-                                manualSyncBusy = false
-                                loginPlatformId = platform.id
-                                route = Route.ACCOUNT_LOGIN
+                            if (!demo && !openingAccountLogin) {
+                                openingAccountLogin = true
+                                accountScope.launch {
+                                    try {
+                                        /* 等抓取完成 Cookie 清理，再让登录页使用 WebView。 */
+                                        accountSyncJob?.cancelAndJoin()
+                                        accountSyncJob = null
+                                        accountSyncing = null
+                                        accountProgress = null
+                                        manualSyncBusy = false
+                                        if (route == Route.ACCOUNT_LIST) {
+                                            loginPlatformId = platform.id
+                                            route = Route.ACCOUNT_LOGIN
+                                        }
+                                    } finally {
+                                        openingAccountLogin = false
+                                    }
+                                }
                             }
                         },
                         onToggle = { account, enabled ->
                             if (!demo) {
-                                repository.accounts.setEnabled(account, enabled)
-                                accounts = repository.accounts.list()
+                                accountScope.launch { repository.accounts.setEnabled(account, enabled) }
                             }
                         },
                         onDelete = { account ->
                             if (!demo) {
-                                repository.accounts.remove(account)
-                                accounts = repository.accounts.list()
+                                accountScope.launch { repository.accounts.remove(account) }
                             }
                         },
                         syncing = if (demo) null else accountSyncing,
-                        syncMessage = if (demo) null else accountSyncMessage,
+                        syncMessage = when {
+                            demo -> null
+                            openingAccountLogin -> "正在结束同步…"
+                            else -> accountSyncMessage
+                        },
                         onSync = { account ->
-                            if (!demo && accountSyncing == null) {
+                            if (!demo && !openingAccountLogin && accountSyncJob?.isActive != true) {
                                 accountSyncing = account.id
                                 accountSyncMessage = null
-                                accountScope.launch {
-                                    val result = AccountSyncEngine.sync(
-                                        context as? android.app.Activity,
-                                        repository,
-                                        account,
-                                    )
-                                    accountSyncing = null
-                                    /* 账号表读在 IO；失败原因也在这份新快照里取，主线程不做 DB 读。 */
-                                    val fresh = withContext(Dispatchers.IO) { repository.accounts.list() }
-                                    accounts = fresh
+                                accountSyncJob = accountScope.launch {
+                                    val result = try {
+                                        AccountSyncEngine.sync(
+                                            context as? android.app.Activity,
+                                            repository,
+                                            account,
+                                        )
+                                    } finally {
+                                        accountSyncing = null
+                                    }
+                                    val fresh = repository.data.value.accounts
                                     accountSyncMessage = when {
                                         /* 失败原因已经写进账号状态里；直接把它抬到这条消息上，
                                            别让用户只看到一句「没同步上」却不知道要不要重新登录。 */
                                         result == null -> fresh.firstOrNull { it.id == account.id }
                                             ?.lastSyncResult
                                             ?: "这次没同步上"
-                                        result.added == 0 && result.updated == 0 -> "同步成功 · 没有新件"
-                                        else -> "新增 ${result.added} · 更新 ${result.updated}"
+                                        else -> syncSuccessMessage(result)
                                     }
                                 }
                             }
@@ -1538,12 +1530,7 @@ fun ShowCodeRoot() {
                                 val cookie = android.webkit.CookieManager.getInstance()
                                     .getCookie(Platform.PDD.cookieHost).orEmpty()
                                 if (dev.showcode.core.account.Session.parse(cookie).has(Platform.PDD)) {
-                                    /* 调试入口也要走兜底：加密失败只是不绑定，不崩。 */
-                                    if (repository.accounts.bind(Platform.PDD, null, cookie)
-                                            is dev.showcode.data.AccountStore.BindResult.Ok
-                                    ) {
-                                        accounts = repository.accounts.list()
-                                    }
+                                    accountScope.launch { repository.accounts.bind(Platform.PDD, null, cookie) }
                                 }
                             }
                         } else {
@@ -1559,19 +1546,10 @@ fun ShowCodeRoot() {
                             onBound = { cookie ->
                                 /* 加密/写库都下 IO；成功才换路由。失败返回 false，
                                    登录页留在原地给可重试提示，既有账号状态不动。 */
-                                val saved = withContext(Dispatchers.IO) {
-                                    when (val bind = repository.accounts.bind(platform, null, cookie)) {
-                                        is dev.showcode.data.AccountStore.BindResult.Ok ->
-                                            repository.accounts.list() to true
-                                        dev.showcode.data.AccountStore.BindResult.Failed ->
-                                            emptyList<dev.showcode.core.account.BoundAccount>() to false
-                                    }
-                                }
-                                if (saved.second) {
-                                    accounts = saved.first
-                                    route = Route.ACCOUNT_LIST
-                                }
-                                saved.second
+                                val saved = repository.accounts.bind(platform, null, cookie) is
+                                    dev.showcode.data.AccountStore.BindResult.Ok
+                                if (saved) route = Route.ACCOUNT_LIST
+                                saved
                             },
                         )
                     }
@@ -1586,10 +1564,7 @@ fun ShowCodeRoot() {
                         ParcelDetailScreen(
                             parcel = parcel,
                             onBack = { route = parcelDetailReturn },
-                            onOpenTaobao = {
-                                if (demo) dev.showcode.core.LaunchOutcome.Opened
-                                else repository.openTaobaoLookup()
-                            },
+                            onOpenPlatform = repository::openParcelLookup,
                             isDemo = demo,
                         )
                     }

@@ -47,9 +47,11 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -70,6 +72,7 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import dev.showcode.R
 import dev.showcode.core.LaunchOutcome
+import dev.showcode.core.account.Platform
 import dev.showcode.core.NextStop
 import dev.showcode.core.Owner
 import dev.showcode.core.Parcel
@@ -126,6 +129,16 @@ private const val TILES_ENTRY_THRESHOLD = 3
 /** 撤销窗口。现场误触成本极高（手抖、戴手套、屏幕有水、后面有人催），没有撤销的「已取」是危险的。 */
 private const val UNDO_WINDOW_MS = 3_000L
 
+internal data class OnsiteEntry(val owner: Owner, val index: Int, val found: Boolean)
+
+internal fun onsiteEntry(items: List<Parcel>, parcelId: Long?): OnsiteEntry {
+    val target = items.firstOrNull { it.id == parcelId }
+    val owner = target?.owner ?: if (items.any { it.owner == Owner.SELF }) Owner.SELF
+    else items.firstOrNull()?.owner ?: Owner.SELF
+    val index = items.filter { it.owner == owner }.indexOfFirst { it.id == parcelId }
+    return OnsiteEntry(owner, index.coerceAtLeast(0), target != null)
+}
+
 /**
  * 现场模式（全屏出示）。story-4 —— 整个产品唯一不可妥协的一屏，
  * 其他 6 条故事都是为了让用户能走到这里。
@@ -156,15 +169,19 @@ fun OnsiteScreen(
     onUndoPicked: (Parcel) -> Unit,
     onOpenNextPoint: (NextStop) -> Unit,
     onRefresh: () -> Unit,
-    /** 空码件的出口：拉起淘宝查询单号。返回值决定失败时要不要给降级提示。 */
-    onOpenTaobao: (Parcel) -> LaunchOutcome = { LaunchOutcome.NoTarget },
+    /** 打开包裹所属平台的待取或订单页。 */
+    onOpenPlatform: (Platform) -> LaunchOutcome = { LaunchOutcome.NoTarget },
     /** 空码件的详情页入口：运单号、阶段、完整轨迹。 */
     onOpenParcelDetail: (Parcel) -> Unit = {},
 ) {
     val context = LocalContext.current
-    var group by remember { mutableStateOf(Owner.SELF) }
-    var undoTarget by remember { mutableStateOf<Parcel?>(null) }
-    var staleNoticeDismissed by remember { mutableStateOf(false) }
+    val entry = remember(items, focusParcelId) { onsiteEntry(items, focusParcelId) }
+    var group by rememberSaveable(pointKey, focusParcelId) { mutableStateOf(entry.owner) }
+    var focusApplied by rememberSaveable(pointKey, focusParcelId) {
+        mutableStateOf(focusParcelId == null || entry.found)
+    }
+    var undoTarget by remember(pointKey) { mutableStateOf<Parcel?>(null) }
+    var staleNoticeDismissed by remember(pointKey) { mutableStateOf(false) }
     /* 演示态的点击反馈留在 App 内：不写剪贴板（Android 13+ 会冒系统浮层），
        也不拉起淘宝。录制时任何一帧都不该出现系统 UI。 */
     var demoFeedback by remember { mutableStateOf<String?>(null) }
@@ -192,7 +209,9 @@ fun OnsiteScreen(
     /* 演示态冻结时钟：倒计时文本在整段录制里保持不动，方便截帧，也不会自己跨状态。 */
     val tickingNow = if (isDemo) now else rememberTickingNow(if (hasDueSoon) 1_000L else 30_000L)
 
-    val pagerState = rememberPagerState { groupItems.size }
+    val pagerState = key(pointKey, focusParcelId) {
+        rememberPagerState(initialPage = entry.index) { groupItems.size }
+    }
 
     /* 静默只在「有码可看」时启用：收工卡上还藏着出口，等于把用户关在空屏里。
        读屏开着时也不启用——那些控件不是装饰，是导航。 */
@@ -205,42 +224,22 @@ fun OnsiteScreen(
         resetKey = listOf(pagerState.currentPage, group, undoTarget?.id, staleNoticeDismissed, focusParcelId),
     )
 
-    // 从平铺总览点回来的那一件可能属于另一个组（代取件），所以先切组。
-    LaunchedEffect(focusParcelId) {
-        val target = items.firstOrNull { it.id == focusParcelId } ?: return@LaunchedEffect
-        if (showGroupSwitch && target.owner != group) group = target.owner
-    }
-    // 定位只跟 (group, focusParcelId) 走，**不能**跟列表长度走：
-    // 点「已取」后列表会少一件，若把 size 当 key，这里就会滚回第 0 页，
-    // 而正确的行为是保持索引不动——列表缩短一格，下一件自然滑到眼前。
-    LaunchedEffect(group, focusParcelId) {
-        val target = groupItems.indexOfFirst { it.id == focusParcelId }
-        val page = if (target >= 0) target else 0
-        if (pagerState.currentPage != page) pagerState.scrollToPage(page)
+    // 桌面组件冷启动时，等目标件读到后定位一次。之后取件或刷新都交给轮播保存当前件。
+    LaunchedEffect(entry, group, focusApplied) {
+        if (!focusApplied && entry.found) {
+            if (group != entry.owner) {
+                group = entry.owner
+            } else {
+                pagerState.scrollToPage(entry.index)
+                focusApplied = true
+            }
+        }
     }
 
     LaunchedEffect(undoTarget) {
         val target = undoTarget ?: return@LaunchedEffect
         delay(UNDO_WINDOW_MS)
         if (undoTarget == target) undoTarget = null
-    }
-
-    /* 从收工卡直接跳到下一个点时，这一屏不会重建（route 仍是 ONSITE），
-       所以本地状态必须自己归零。少了这一笔，新点只有代取件时会出现一个空的现场模式；
-       而 staleNotice 挂着上一个点的判断，也是同一类错。
-
-       首次组合必须跳过：从平铺页带着 focusParcelId 进来时，
-       上面那条定位 effect 已经把页码挪到目标件，这里再拉回 0 就是把它抹掉。 */
-    var lastPointKey by remember { mutableStateOf(pointKey) }
-    LaunchedEffect(pointKey) {
-        if (lastPointKey == pointKey) return@LaunchedEffect
-        lastPointKey = pointKey
-        group = Owner.SELF
-        staleNoticeDismissed = false
-        // 换点了，上一个点的撤销窗口就结束了：留在这儿的话，撤销条会对着新点的码
-        // 去撤销旧点的那一件——屏幕上看起来完全正常，而那正是最坏的错。
-        undoTarget = null
-        pagerState.scrollToPage(0)
     }
 
     /* pointerInput(Unit) 不随重组重启，所以必须由 rememberUpdatedState 接住最新的 wake。 */
@@ -270,7 +269,12 @@ fun OnsiteScreen(
                         familyCount = familyCount,
                         familyLabel = familyLabel,
                         selected = group,
-                        onSelect = { group = it },
+                        onSelect = {
+                            if (group != it) {
+                                group = it
+                                pagerState.requestScrollToPage(0)
+                            }
+                        },
                     )
                 }
             }
@@ -314,11 +318,13 @@ fun OnsiteScreen(
 
                 HorizontalPager(
                     state = pagerState,
+                    key = { groupItems[it].id },
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
                 ) { index ->
                     val parcel = groupItems.getOrElse(index) { return@HorizontalPager }
+                    val lookup = pickupLookupFor(parcel, isDemo)
                     val urgency = urgencyOf(parcel, tickingNow)
                     // 邻页露边（教务 SchedulePagerMotion 同式）：缩 0.97、淡 0.22，
                     // 多件时暗示「旁边还有一件」；单件时 offset 恒为 0，不出现。
@@ -337,6 +343,7 @@ fun OnsiteScreen(
                     ) {
                     OnsiteCodeBody(
                         parcel = parcel,
+                        lookup = lookup,
                         urgency = urgency,
                         lockerLabel = lockerLabelOf(parcel.pointKind),
                         deadlineText = deadlineText(parcel, urgency, tickingNow),
@@ -345,15 +352,17 @@ fun OnsiteScreen(
                             if (isDemo) demoFeedback = copiedCodeFeedback
                             else copyCode(context, parcel.code, R.string.onsite_copied)
                         },
-                        onCopyTracking = {
-                            if (isDemo) demoFeedback = copiedTrackingFeedback
-                            else trackingLookupText(parcel)?.let {
-                                copyCode(context, it, R.string.onsite_tracking_copied)
+                        onCopyTracking = lookup?.trackingNumber?.let { trackingNumber ->
+                            {
+                                if (isDemo) demoFeedback = copiedTrackingFeedback
+                                else copyCode(context, trackingNumber, R.string.onsite_tracking_copied)
                             }
                         },
-                        onQueryTaobao = {
-                            if (isDemo) demoFeedback = queryFeedback
-                            else performTrackingLookup(context, parcel, onOpenTaobao)
+                        onOpenPlatform = lookup?.takeIf { it.platform != null }?.let { target ->
+                            {
+                                if (isDemo) demoFeedback = queryFeedback
+                                else performTrackingLookup(context, target, onOpenPlatform)
+                            }
                         },
                         onOpenDetail = { onOpenParcelDetail(parcel) },
                     )

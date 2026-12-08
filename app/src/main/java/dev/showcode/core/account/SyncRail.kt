@@ -29,6 +29,9 @@ enum class ChannelState {
     /** 最近一次尝试失败；登录失效也算。 */
     FAILED,
 
+    /** 订单列表读到了，仍有件的详情或轨迹需要补齐。 */
+    PARTIAL,
+
     /** 配好了，但从没成功过。 */
     NEVER,
 
@@ -76,6 +79,8 @@ data class SyncRailState(
     val needsLoginLabels: List<String> = emptyList(),
 ) {
     val running: Boolean get() = channels.any { it.state == ChannelState.RUNNING }
+    val incompleteLabels: List<String>
+        get() = channels.filter { it.state != ChannelState.OFF && it.state != ChannelState.FRESH }.map { it.label }
 }
 
 /** 短信通道的输入。账号那条直接从 [BoundAccount] 读，不需要额外结构。 */
@@ -98,6 +103,7 @@ fun isSuccessResult(result: String?): Boolean = result?.startsWith(SYNC_OK_PREFI
 
 /** 默认新鲜窗口：和自动同步的节流一致（15 分钟）。 */
 const val SYNC_FRESH_MS = 15 * MINUTE_MS
+private const val SMS_SYNC_FRESH_MS = 120 * MINUTE_MS
 
 /**
  * 拼出四条通道。缺的账号补成 OFF，而不是从列表里消失——
@@ -112,7 +118,7 @@ fun syncRailState(
     freshMs: Long = SYNC_FRESH_MS,
 ): SyncRailState {
     val channels = buildList {
-        add(smsChannel(sms, now, freshMs))
+        add(smsChannel(sms, now, SMS_SYNC_FRESH_MS))
         listOf(Platform.JD, Platform.TB, Platform.PDD).forEach { platform ->
             val account = accounts.firstOrNull { it.platform == platform && it.state != AccountState.BROKEN }
                 ?: accounts.firstOrNull { it.platform == platform }
@@ -135,7 +141,7 @@ fun syncRailState(
             .mapNotNull { it.lastAt }
             .maxOrNull(),
         failedLabels = channels.filter { it.state == ChannelState.FAILED }.map { it.label },
-        needsLoginLabels = channels.filter { it.needsLogin }.map { it.label },
+        needsLoginLabels = channels.filter { it.state == ChannelState.FAILED && it.needsLogin }.map { it.label },
     )
 }
 
@@ -192,6 +198,7 @@ private fun accountChannel(
         needsLogin -> ChannelState.FAILED
         lastFailed -> ChannelState.FAILED
         account.lastSyncAt == null -> ChannelState.NEVER
+        account.lastSyncPartial -> ChannelState.PARTIAL
         now - account.lastSyncAt <= freshMs -> ChannelState.FRESH
         else -> ChannelState.STALE
     }
@@ -219,6 +226,7 @@ private fun accountChannel(
         detail = detail,
         accountId = account.id,
         action = when {
+            state == ChannelState.PARTIAL -> ChannelAction.RETRY
             state != ChannelState.FAILED -> ChannelAction.NONE
             needsLogin -> ChannelAction.RELOGIN
             else -> ChannelAction.RETRY

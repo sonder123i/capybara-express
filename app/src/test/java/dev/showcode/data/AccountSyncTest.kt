@@ -3,11 +3,14 @@ package dev.showcode.data
 import dev.showcode.core.account.AccountState
 import dev.showcode.core.account.FailureKind
 import dev.showcode.core.account.FetchOutcome
+import dev.showcode.core.account.Platform
 import dev.showcode.core.account.SYNC_OK_PREFIX
 import dev.showcode.core.account.allDetailsFailed
 import dev.showcode.core.account.detailBatchFailed
+import dev.showcode.core.account.fallbackFetchedParcel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -21,9 +24,18 @@ import org.junit.Test
 class AccountSyncTest {
 
     @Test
+    fun earlyWritesOfSplitParcelsUseSeparateKeys() {
+        val order = checkNotNull(fallbackFetchedParcel(Platform.PDD, "pdd", "order", "待取件", null, 1L))
+        val first = order.copy(trackingNo = "TRACK-1")
+        val second = order.copy(trackingNo = "TRACK-2")
+        assertNotEquals(earlyKeyOf(first), earlyKeyOf(second))
+        assertNotEquals(earlyKeyOf(order), earlyKeyOf(first))
+    }
+
+    @Test
     fun authFailureExpiresTheAccount() {
         val decision = decideSync(
-            FetchOutcome.Failure("订单页返回 HTTP 403", FailureKind.AUTH),
+            FetchOutcome.Failure("订单页返回 HTTP 401", FailureKind.AUTH),
         )
         assertTrue(decision is SyncDecision.Failed)
         val failed = decision as SyncDecision.Failed

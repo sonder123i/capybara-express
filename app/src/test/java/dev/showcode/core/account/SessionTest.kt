@@ -62,7 +62,7 @@ class SessionTest {
 
     @Test
     fun `合并 - 刷新集新补的键保留，旧键不丢`() {
-        val merged = Session.merge("pt_key=a; pt_pin=b", "thor=x; jxsid=y")
+        val merged = requireNotNull(Session.mergeRefresh(Platform.JD, "pt_key=a; pt_pin=b", "thor=x; jxsid=y"))
         assertEquals("a", merged["pt_key"])
         assertEquals("b", merged["pt_pin"])
         assertEquals("x", merged["thor"])
@@ -72,16 +72,31 @@ class SessionTest {
 
     @Test
     fun `合并 - 同名键以刷新集为准`() {
-        val merged = Session.merge("pt_key=old; pt_pin=b", "pt_key=new")
+        val merged = requireNotNull(Session.mergeRefresh(Platform.JD, "pt_key=old; pt_pin=b", "pt_key=new"))
         assertEquals("new", merged["pt_key"])
         assertEquals("b", merged["pt_pin"])
     }
 
     @Test
-    fun `合并 - 匿名刷新集仍不满足登录判据`() {
-        assertFalse(Session.merge("pt_key=a; pt_pin=b", "thor=x; jxsid=y").has(Platform.TB))
-        val anonJd = Session.merge("pt_key=a; pt_pin=b", "pt_key=; thor=x")
-        assertFalse(anonJd.has(Platform.JD))
+    fun `回写时忽略空值与未变化的凭据`() {
+        assertNull(Session.mergeRefresh(Platform.JD, "pt_key=a; pt_pin=b", "pt_key=; pt_pin=b"))
+        assertNull(Session.mergeRefresh(Platform.TB, "pt_key=a; pt_pin=b", "thor=x"))
+    }
+
+    @Test
+    fun `同一个拼多多账号可以用旧版用户键回写`() {
+        val merged = Session.mergeRefresh(
+            Platform.PDD, "pdd_user_id=123; PDDAccessToken=old", "pdduid=123; PDDAccessToken=new",
+        )
+        assertEquals("new", merged?.get("PDDAccessToken"))
+        assertEquals("123", merged?.get("pdd_user_id"))
+    }
+
+    @Test
+    fun `拒绝回写不同账号的会话`() {
+        assertNull(Session.mergeRefresh(Platform.PDD, "pdduid=123; PDDAccessToken=old", "pdd_user_id=456; PDDAccessToken=new"))
+        assertNull(Session.mergeRefresh(Platform.JD, "pt_pin=a; pt_key=old", "pt_pin=b; pt_key=new"))
+        assertNull(Session.mergeRefresh(Platform.TB, "unb=123; cookie2=old", "unb=456; cookie2=new"))
     }
 
     @Test
