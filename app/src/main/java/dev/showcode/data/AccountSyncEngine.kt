@@ -11,15 +11,14 @@ import dev.showcode.core.account.FetchedParcel
 import dev.showcode.core.account.Platform
 import dev.showcode.core.account.SYNC_OK_PREFIX
 import dev.showcode.core.account.SyncProgress
+import dev.showcode.core.account.planAccountSync
 import dev.showcode.data.fetch.JdFetcher
 import dev.showcode.data.fetch.PddFetcher
 import dev.showcode.data.fetch.TbFetcher
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
 /**
@@ -48,18 +47,7 @@ object AccountSyncEngine {
         /** 分段耗时；null = 不打点。 */
         perf: SyncPerf? = null,
     ): AccountSyncResult? = withContext(Dispatchers.IO) {
-        try {
-            repository.setSyncingAccount(account.id)
-            syncOnIo(activity, repository, account, force, onProgress, perf)
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (error: Exception) {
-            Slog.w(TAG, error) { "account sync could not finish" }
-            repository.accounts.markFailure(account, account.state, "这次没同步上，稍后再试", System.currentTimeMillis())
-            null
-        } finally {
-            withContext(NonCancellable) { repository.setSyncingAccount(null) }
-        }
+        syncOnIo(activity, repository, account, force, onProgress, perf)
     }
 
     private suspend fun syncOnIo(
@@ -72,23 +60,24 @@ object AccountSyncEngine {
     ): AccountSyncResult? {
         if (!account.enabled) return null
         if (activity == null) {
-            repository.accounts.markFailure(account, account.state, "需要在 App 前台才能同步", System.currentTimeMillis())
+            repository.accounts.mark(account, AccountState.EXPIRED, "需要在 App 前台才能同步")
             return null
         }
         val cookie = repository.accounts.cookieOf(account)
         if (cookie == null) {
-            repository.accounts.markFailure(account, AccountState.BROKEN, "凭据解不开，需要重新登录", System.currentTimeMillis())
+            repository.accounts.mark(account, AccountState.BROKEN, "凭据解不开，需要重新登录")
             return null
         }
-        /* 拼多多即使强制同步也需要已知运单来复核列表状态不明的旧到站件。 */
-        val knownByOrder = if (force && account.platform != Platform.PDD) {
+        /* 详情门控的数据面：这个账号库里已有的件，按订单号索引。
+           读一次给抓取器，状态没变的单就不再进详情页（见 core/account/DetailGate.kt）。
+           强制重抓时传空表：门控认为「什么都没有」，于是每一单都会重新读。 */
+        val known = if (force) {
             emptyMap()
         } else {
-            repository.parcelsForAccountSync(account.id)
-                .filter { !it.orderSn.isNullOrBlank() }
-                .groupBy { it.orderSn.orEmpty() }
+            repository.parcelsForAccountSync()
+                .filter { it.accountId == account.id && !it.orderSn.isNullOrBlank() }
+                .associateBy { it.orderSn.orEmpty() }
         }
-        val known = knownByOrder.mapNotNull { (order, parcels) -> parcels.singleOrNull()?.let { order to it } }.toMap()
         perf?.mark("known_ready", account.platform.id, "known=${known.size}")
         /* 列表阶段先报出去：用户至少知道这 20 秒不是在等一个死界面。 */
         onProgress(SyncProgress.Orders)
@@ -99,18 +88,16 @@ object AccountSyncEngine {
         val onParcelReady: suspend (FetchedParcel) -> Unit = { item ->
             early.accept(repository, account.id, item, perf, account.platform.id)
         }
-        /* 只接收已读到订单数据的官方会话，避免登录页或验证页覆盖凭据。 */
-        val refreshedCookie = AtomicReference<String?>(null)
+        /* 京东会在抓取过程中轮换/补齐会话 Cookie；抓取器在清理前交回来，
+           这里并回账号密文。失败路径也要收——登录挑战页可能已经补了键。 */
+        val refreshedCookie = java.util.concurrent.atomic.AtomicReference<String?>(null)
         val outcome = when (account.platform) {
             Platform.PDD -> PddFetcher.fetch(
                 activity = activity,
                 accountId = account.id,
                 cookie = cookie,
                 known = known,
-                knownByOrder = knownByOrder,
-                force = force,
                 onProgress = onProgress,
-                onCookie = { refreshedCookie.set(it) },
                 onParcelReady = onParcelReady,
                 perf = perf,
             )
@@ -121,7 +108,6 @@ object AccountSyncEngine {
                 known = known,
                 neverSynced = account.lastSyncAt == null,
                 onProgress = onProgress,
-                onCookie = { refreshedCookie.set(it) },
                 onParcelReady = onParcelReady,
                 perf = perf,
             )
@@ -157,7 +143,12 @@ object AccountSyncEngine {
                 } else {
                     baseMessage
                 }
-                repository.accounts.markFailure(account, state, message, at)
+                repository.accounts.mark(account, state, message)
+                if (decision.retryable) {
+                    repository.prefs.lastTransientFailureAt = at
+                } else {
+                    repository.prefs.lastTransientFailureAt = 0L
+                }
                 perf?.mark("failed", account.platform.id, "retryable=${decision.retryable} early=${early.count}")
                 /* release 只留错误码与平台标识；原因文案属于业务信息，只在 debug 打。 */
                 Slog.failure(TAG, if (decision.retryable) "TRANSIENT" else "AUTH", account.platform.id)
@@ -170,30 +161,50 @@ object AccountSyncEngine {
                    也会让整批的规划拿它自己刚写的行做一次无意义匹配。 */
                 val appliedEarly = early.appliedKeys()
                 val remaining = decision.parcels.filterNot { earlyKeyOf(it) in appliedEarly }
-                val activeOrders = decision.parcels.filter { it.stage != dev.showcode.core.Stage.DONE }
-                    .mapNotNull { it.orderSn }.toSet()
+                // 必须看见退休行：平台重新给出这件时要能把它从 retirement 里捞回来。
+                val actions = planAccountSync(remaining, repository.parcelsForAccountSync())
+                Slog.safe(TAG, "actions=${actions.size} early=${early.count} remaining=${remaining.size}")
+                actions.forEach { action ->
+                    val item = action.item
+                    val verdict = when (action) {
+                        is dev.showcode.core.account.AccountSyncAction.Insert -> "INSERT"
+                        is dev.showcode.core.account.AccountSyncAction.Update -> "UPDATE"
+                        is dev.showcode.core.account.AccountSyncAction.Skip -> "SKIP(${action.reason})"
+                    }
+                    Slog.i(TAG) {
+                        "$verdict sn=${Slog.mask(item.orderSn)} tracking=${Slog.mask(item.trackingNo)} " +
+                            "stage=${item.stage} codeKind=${item.codeKind} " +
+                            "point=${item.pointName?.length ?: 0}字"
+                    }
+                }
                 /* 退休与合并放在 repository 的同一个事务里：
                    历史卡片 + 上次进来、这次两处接口都不再返回的残留在途行都在这里处理。
                    空 seenOrderSns 说明这次抓取不完整，宁可留着也不误删（由 repository 判断）。 */
                 val result = repository.applyAccountSync(
-                    items = remaining,
+                    actions = actions,
                     at = at,
                     accountId = account.id,
-                    historyOrderSns = decision.historyOrderSns.filterNot { it in activeOrders },
+                    historyOrderSns = decision.historyOrderSns,
                     seenOrderSns = decision.seenOrderSns,
-                    retireOrderSns = decision.retireOrderSns.filterNot { it in activeOrders },
-                    earlyAdded = early.added,
-                    earlyUpdated = early.updatedCount,
+                    retireOrderSns = decision.retireOrderSns,
+                )
+                repository.prefs.lastTransientFailureAt = 0L
+                /* 单件详情失败的数量属于本次抓取，不进库；带上它，状态行才不会把
+                   「3 件没抓到」说成「没有新件」。 */
+                val withDetails = result.copy(
+                    added = result.added + early.added,
+                    updated = result.updated + early.updatedCount,
                     detailsFailed = decision.detailsFailed,
                     fallbackCount = decision.fallbackCount,
-                ) ?: return null
+                )
                 perf?.mark(
                     "apply_done",
                     account.platform.id,
-                    "remaining=${remaining.size} early=${early.count} " +
-                        "added=${result.added} updated=${result.updated}",
+                    "actions=${actions.size} early=${early.count} " +
+                        "added=${withDetails.added} updated=${withDetails.updated}",
                 )
-                return result
+                repository.accounts.mark(account, AccountState.ACTIVE, syncSuccessMessage(withDetails), at)
+                return withDetails
             }
         }
     }
@@ -232,7 +243,7 @@ sealed interface SyncDecision {
 /**
  * 抓取结局 → 账号状态。
  *
- * 只有证据指向登录失效（[FailureKind.AUTH]：订单来源要求登录、返回 401 或明确会话失效）
+ * 只有证据指向登录失效（[FailureKind.AUTH]：跳到登录/通行证页、401/403、会话失效响应）
  * 才置 `EXPIRED`。断网、超时、5xx、页面结构异常都归可重试：账号保持原状态，
  * 文案是「这次没同步上，稍后再试」，而不是催人重新登录。
  */
@@ -381,8 +392,5 @@ private class EarlyWrites {
 }
 
 /** 提前写的去重键：订单号优先，退回运单号；两者都没有就不提前写。 */
-internal fun earlyKeyOf(item: FetchedParcel): String? = when {
-    item.trackingNo.isNotBlank() -> "tracking:${item.trackingNo}"
-    !item.orderSn.isNullOrBlank() -> "order:${item.accountId}:${item.orderSn}"
-    else -> null
-}
+private fun earlyKeyOf(item: FetchedParcel): String? =
+    item.orderSn?.takeIf { it.isNotBlank() } ?: item.trackingNo.takeIf { it.isNotBlank() }

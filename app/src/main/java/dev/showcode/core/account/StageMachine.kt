@@ -43,8 +43,7 @@ object StageMachine {
      */
     private val PICKED = Regex(
         "已取件|已取走|本人取件|本人签收|完成取件|取件完成|取件成功|已完成取件|" +
-            "已取出签收|已取出|已领取|" +
-            "已从(?:\\s*【[^】。！？]{1,120}】\\s*|[^，。；\\n]{0,40})取出",
+            "已取出签收|已取出|已领取|已从[^，。；\\n]{0,40}取出",
     )
 
     /**
@@ -137,7 +136,6 @@ object StageMachine {
         val index: Int? = null,
         val at: Long? = null,
         val reason: String,
-        val explicitPickup: Boolean = false,
     )
 
     /**
@@ -177,7 +175,7 @@ object StageMachine {
                     } else {
                         "前 $i 条认不出，回退到第 ${i + 1} 条（时间 ${entry.at}）"
                     }
-                    return StagePick(stage, i + 1, entry.at, reason, isExplicitPickup(entry.text))
+                    return StagePick(stage, i + 1, entry.at, reason)
                 }
             }
             return StagePick(
@@ -189,7 +187,7 @@ object StageMachine {
         }
 
         if (usable.any { isExplicitPickup(it.text) }) {
-            return StagePick(Stage.DONE, reason = "无时间戳：存在明确取件", explicitPickup = true)
+            return StagePick(Stage.DONE, reason = "无时间戳：存在明确取件")
         }
 
         val recognized = usable.map { stageOfTrace(it.text) }.filter { it != Stage.UNKNOWN }

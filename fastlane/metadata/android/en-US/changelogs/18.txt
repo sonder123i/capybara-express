@@ -1,3 +1,0 @@
-· Recheck older Pinduoduo pickups in batches, including orders missing from the current list.
-· Match collection to the full tracking number and use the correct tracking event.
-· Limit detail page waits so a slow page does not block later checks.

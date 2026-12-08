@@ -20,14 +20,8 @@ import java.text.Normalizer
  */
 
 /** 一条消息的稳定身份。 */
-fun messageFingerprint(message: IncomingMessage): String {
-    val content = "${message.channel.name}\u0000${message.sender.trim()}\u0000${normalizeBody(message.body)}"
-    val material = if (message.channel == Source.SMS) {
-        val eventAt = message.sentAt?.takeIf { it > 0 } ?: message.receivedAt
-        "$content\u0000$eventAt"
-    } else {
-        content
-    }
+fun messageFingerprint(channel: Source, sender: String, body: String): String {
+    val material = "${channel.name}\u0000${sender.trim()}\u0000${normalizeBody(body)}"
     return sha256Hex(material)
 }
 
@@ -216,19 +210,8 @@ private fun parcelAction(
     candidates: List<ExistingParcel>,
 ): ParcelAction {
     val key = pointKey(parsed.pointName)
-    val tracking = parsed.trackingNo.trim()
-    val hardMatch = tracking.takeIf { it.isNotBlank() }?.let { number ->
-        candidates.firstOrNull { it.trackingNo?.trim() == number }
-    }
-    val exact = (
-        candidates.filter { it.code == parsed.code && it.pointKey == key } +
-            listOfNotNull(existingParcels[parsed.code to key])
-        ).distinctBy { it.id }.filter {
-        it.codeKind != CodeKind.SUFFIX &&
-            (tracking.isBlank() || it.trackingNo.isNullOrBlank() || it.trackingNo.trim() == tracking)
-    }
-    val match = hardMatch?.let { FoundParcel(it, byTracking = true) }
-        ?: chooseWeakMatch(exact)?.let { FoundParcel(it, byTracking = false) }
+    val exact = existingParcels[parsed.code to key]
+    val match = exact?.let { FoundParcel(it, byTracking = false) }
         ?: findCrossChannel(parsed, key, candidates, message.receivedAt)
         ?: return ParcelAction.Insert(parsed, key)
     val found = match.row
@@ -243,12 +226,6 @@ private fun parcelAction(
             ParcelAction.Insert(parsed, key)
         else -> ParcelAction.AlreadyPicked(found.id, parsed, key)
     }
-}
-
-/** 有多条仍待取的候选时，不能用弱身份任选一件。 */
-private fun chooseWeakMatch(rows: List<ExistingParcel>): ExistingParcel? {
-    val pending = rows.filterNot { it.picked }
-    return if (pending.isEmpty()) rows.firstOrNull() else pending.singleOrNull()
 }
 
 /**
@@ -267,6 +244,12 @@ private fun findCrossChannel(
     receivedAt: Long,
 ): FoundParcel? {
     val incoming = parsed.trackingNo.trim()
+    if (incoming.isNotEmpty()) {
+        candidates.firstOrNull { row ->
+            row.trackingNo?.trim().orEmpty().let { it.isNotEmpty() && it == incoming }
+        }?.let { return FoundParcel(it, byTracking = true) }
+    }
+
     val suffix = when {
         incoming.isNotEmpty() -> incoming.takeLast(5)
         // 账号行才会给「后五位」；ParsedParcel 不带 codeKind，这里按形状识别（五位纯数字）。
@@ -274,18 +257,17 @@ private fun findCrossChannel(
         else -> ""
     }
     if (suffix.length != 5) return null
-    val compatible = candidates.filter { row ->
-        if (row.pointKey != key) return@filter false
+    return candidates.firstOrNull { row ->
+        if (row.pointKey != key) return@firstOrNull false
         val existingTracking = row.trackingNo?.trim().orEmpty()
         // 双方都有运单号却不同，是两件不同的货：后五位相同也不能并。
         if (existingTracking.isNotEmpty() && incoming.isNotEmpty() && existingTracking != incoming) {
-            return@filter false
+            return@firstOrNull false
         }
         val rowSuffix = existingTracking.takeLast(5)
         val codeHit = row.code == suffix || (rowSuffix.isNotEmpty() && rowSuffix == suffix)
         codeHit && kotlin.math.abs(receivedAt - row.receivedAt) <= SAME_SUFFIX_WINDOW_MS
-    }
-    return chooseWeakMatch(compatible)?.let { FoundParcel(it, byTracking = false) }
+    }?.let { FoundParcel(it, byTracking = false) }
 }
 
 private fun looksLikeSuffix(code: String): Boolean = code.length == 5 && code.all { it.isDigit() }

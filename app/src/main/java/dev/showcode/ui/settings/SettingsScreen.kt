@@ -62,7 +62,6 @@ import dev.showcode.core.Parcel
 import dev.showcode.core.Urgency
 import dev.showcode.core.UrgencyThresholds
 import dev.showcode.core.urgencyOf
-import dev.showcode.core.isPendingPickup
 import dev.showcode.data.Prefs
 import dev.showcode.data.update.DownloadPhase
 import dev.showcode.data.update.UpdateCenter
@@ -147,7 +146,7 @@ fun SettingsScreen(
     onStartDemo: () -> Unit = {},
 ) {
     var familyLabelDraft by remember { mutableStateOf(familyLabel) }
-    val dueSoon = parcels.filter { it.isPendingPickup && urgencyOf(it, now, thresholds) == Urgency.DUE_SOON }
+    val dueSoon = parcels.filter { !it.picked && urgencyOf(it, now, thresholds) == Urgency.DUE_SOON }
 
     /* ── 更新：状态住在 UpdateCenter 里，不跟着这一屏生灭 ───────────── */
     val context = LocalContext.current

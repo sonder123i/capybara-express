@@ -1,7 +1,6 @@
 package dev.showcode.data.fetch
 
 import android.app.Activity
-import android.content.Context
 import android.graphics.Color
 import android.net.Uri
 import android.os.SystemClock
@@ -29,12 +28,10 @@ import dev.showcode.core.account.Session
 import dev.showcode.core.account.SyncPhase
 import dev.showcode.core.account.SyncProgress
 import dev.showcode.core.account.TraceParser
-import dev.showcode.core.account.acceptsPddStationRecheck
 import dev.showcode.core.account.conflictsWithOrderStatus
 import dev.showcode.core.account.detailBatchFailed
 import dev.showcode.core.account.detailNeeded
 import dev.showcode.core.account.fallbackFetchedParcel
-import dev.showcode.core.account.hasTimedPddTrace
 import dev.showcode.core.account.isActiveOrderPrompt
 import dev.showcode.core.account.isBlockedOrderPrompt
 import dev.showcode.core.account.isFinishedOrderPrompt
@@ -42,12 +39,10 @@ import dev.showcode.core.account.isReturnOrRefundTrace
 import dev.showcode.core.account.isReturnStatusBanner
 import dev.showcode.core.account.isTerminalTrackStatus
 import dev.showcode.core.account.isVirtualGoodsTitle
-import dev.showcode.core.account.needsPddStationRecheck
 import dev.showcode.core.account.normalizeImageUrl
 import dev.showcode.core.account.orderTimeMs
 import dev.showcode.core.account.pddPriceText
 import dev.showcode.core.account.pickGoodsImage
-import dev.showcode.core.account.pddStationRechecks
 import dev.showcode.core.account.stageOfPrompt
 import dev.showcode.core.account.trackStatusPrompt
 import dev.showcode.core.account.trackStatusStage
@@ -81,13 +76,9 @@ object PddFetcher {
        8 与京东一致；拼多多单件比淘宝纯 HTTP 慢，所以不照搬淘宝的 16。 */
     private const val MAX_DETAILS = 8
     private const val DETAIL_BUDGET_MS = 25_000L
-    private const val RETRY_DETAIL_BUDGET_MS = 50_000L
-    private const val STATION_RECHECK_TIMEOUT_MS = 10_000L
-    private const val RETRY_STATION_RECHECK_TIMEOUT_MS = 15_000L
     private const val HOST = "https://mobile.yangkeduo.com"
     private const val ORDERS = "$HOST/orders.html"
     private const val ORDER_DETAIL = "$HOST/order.html?order_sn="
-    private const val TRACK_DETAIL = "$HOST/goods_express.html"
 
     private val HOSTS = setOf(
         "https://mobile.yangkeduo.com",
@@ -103,11 +94,8 @@ object PddFetcher {
         cookie: String,
         /** 库里这个账号已有的件（键 = 订单号）。状态没变的单不再进详情页。 */
         known: Map<String, Parcel> = emptyMap(),
-        knownByOrder: Map<String, List<Parcel>> = emptyMap(),
-        force: Boolean = false,
         /** 这一轮走到哪一步：顶栏的「读取详情 2/4」就是它。 */
         onProgress: suspend (SyncProgress) -> Unit = {},
-        onCookie: (String) -> Unit = {},
         /** 最终条目里带码的到站件；上层可立即落库，不必等整批。 */
         onParcelReady: suspend (FetchedParcel) -> Unit = {},
         /** 分段耗时；null = 不打点。 */
@@ -174,20 +162,18 @@ object PddFetcher {
                 perf?.mark("list_ready", extra = "caps=${captures.size}")
                 var rounds = 0
                 while (rounds < 4) {
-                    if (runCatching { ordersEnded(captures, parseOrders(captures).size) }
-                            .getOrDefault(false)
-                    ) break
                     clickMore(web)
                     swipeUp(web)
                     rounds++
                     /* 这一轮一个新响应都没有：更靠后的页不会自己出现，直接收工。
                        有数据时 awaitCaptures 会在安静 400ms 后提前返回，不等满上限。 */
                     if (awaitCaptures(web, captures, PAGE_WAIT_MS) <= 0) break
+                    /* 接口已经明确说没有下一页：不再白滑下一轮。解析失败不改变原行为。 */
+                    if (runCatching { ordersEnded(captures, parseOrders(captures).size) }
+                            .getOrDefault(false)
+                    ) break
                 }
                 perf?.mark("paging_done", extra = "rounds=$rounds caps=${captures.size}")
-                if (captures.isEmpty() && looksLikeLogin(evaluate(web, "location.href").orEmpty())) {
-                    return@withContext FetchOutcome.Failure("订单页要求重新登录", FailureKind.AUTH)
-                }
                 httpCode?.let {
                     return@withContext FetchOutcome.Failure(
                         "订单接口请求失败：HTTP $it（$httpUrl）", httpFailureKind(it),
@@ -241,11 +227,7 @@ object PddFetcher {
                         listOrders.filter {
                             isFinishedOrderPrompt(it.prompt) || isBlockedOrderPrompt(it.prompt)
                         }.map { it.sn }
-                    ).distinct().filter { sn ->
-                        // 一条订单级物流状态不能确认拆单里的每一件都已经取出。
-                        knownByOrder[sn].orEmpty().count { !it.retired } <= 1 ||
-                            isBlockedOrderPrompt(promptBySn[sn].orEmpty())
-                    }.toSet()
+                    ).distinct()
 
                 /* 本次实际「看见」的订单号：待收货 + 订单列表。库里上次进来、
                    这次两处都不见的在途行，是残留轨迹（如取消后接口不再返回的单）。
@@ -253,9 +235,6 @@ object PddFetcher {
                    退休逻辑不会误删没翻到的在途件。 */
                 val seenSns = (tracks.map { it.sn } + listOrders.map { it.sn }).toSet()
                 val ordersEnded = ordersEnded(captures, listOrders.size)
-                if (listOrders.isNotEmpty() || tracks.isNotEmpty() || ordersEnded) {
-                    FetcherCookies.snapshot(listOf(ORDERS), Platform.PDD)?.let(onCookie)
-                }
                 Slog.safe(TAG, "ordersEnded=$ordersEnded")
 
                 val candidates = buildList {
@@ -271,7 +250,7 @@ object PddFetcher {
                         )
                     }
                     activeList.forEach { hit -> add(hit) }
-                }.filterNot { it.sn in historySns }.distinctBy { it.sn }
+                }.distinctBy { it.sn }
 
                 val result = mutableListOf<FetchedParcel>()
                 var detailsFailed = 0
@@ -282,95 +261,37 @@ object PddFetcher {
                 /* 状态没变、运单号与码都在的件不再进详情页：那是这次刷新里最贵的一步，
                    而它这次拿回来的会和上次是同一段文字。判据见 core/account/DetailGate.kt。 */
                 val pending = candidates
-                    .filter { force || detailNeeded(it.sn, it.stage, known, now) }
+                    .filter { detailNeeded(it.sn, it.stage, known, now) }
                     .sortedBy { detailRank(it.stage) }
-                /* 旧到站件可能已经翻不到了。用保存的订单号核对详情，分批轮换并保留新件的名额。 */
-                val cursorStore = activity.getSharedPreferences("pdd_station_rechecks", Context.MODE_PRIVATE)
-                val pendingOrders = pending.map { it.sn }.toSet()
-                val recheckLimit = if (force) 6 else (MAX_DETAILS - pending.size).coerceIn(2, 4)
-                val stationRechecks = pddStationRechecks(
-                    knownByOrder = knownByOrder,
-                    excludedOrders = pendingOrders + historySns + virtualSns,
-                    afterId = cursorStore.getLong(accountId, 0),
-                    now = now,
-                    force = force,
-                    limit = recheckLimit,
-                ).associateBy { it.orderSn }
-                val orderBySn = listOrders.associateBy { it.sn }
-                val rechecks = stationRechecks.keys.map { sn -> orderBySn[sn] ?: OrderHit(sn, "", null) }
-                val activeLimit = MAX_DETAILS - rechecks.size
                 /* 详情是 WebView 串行、单件最贵：限名额 + 总预算，超出的走列表兜底，
                    绝不因为「读不完」就从结果里消失（轨迹待补，下次同步补全）。 */
-                val activeTargets = pending.take(activeLimit)
-                val prioritizedActive = if (force) 0 else 1
-                val detailTargets = activeTargets.take(prioritizedActive) + rechecks + activeTargets.drop(prioritizedActive)
-                val overflow = pending.drop(activeLimit)
+                val detailTargets = pending.take(MAX_DETAILS)
+                val overflow = pending.drop(MAX_DETAILS)
                 val unchanged = candidates.size - pending.size
                 perf?.mark(
                     "details_start",
                     extra = "pending=${pending.size} targets=${detailTargets.size} unchanged=$unchanged",
                 )
                 val detailStart = SystemClock.uptimeMillis()
-                val detailBudget = if (force) RETRY_DETAIL_BUDGET_MS else DETAIL_BUDGET_MS
-                val recheckTimeout = if (force) RETRY_STATION_RECHECK_TIMEOUT_MS else STATION_RECHECK_TIMEOUT_MS
                 detailTargets.forEachIndexed { index, order ->
                     onProgress(SyncProgress(SyncPhase.DETAILS, index + 1, detailTargets.size))
                     /* 单条详情超时/改版不能把整批已拿到的件一起丢掉；一条失败就继续下一条。 */
-                    val remainingBudget = detailBudget - (SystemClock.uptimeMillis() - detailStart)
-                    val recheck = stationRechecks[order.sn]
-                    val trace = if (remainingBudget <= 0) {
+                    val overBudget = SystemClock.uptimeMillis() - detailStart > DETAIL_BUDGET_MS
+                    val trace = if (overBudget) {
                         Slog.i(TAG) { "detail-budget-exceeded sn=${Slog.mask(order.sn)} fallback" }
                         TraceParse(null)
                     } else {
                         try {
-                            val timeout = when {
-                                recheck != null -> {
-                                    cursorStore.edit().putLong(accountId, recheck.cursor).apply()
-                                    minOf(remainingBudget, recheckTimeout)
-                                }
-                                index == 0 && rechecks.isNotEmpty() -> remainingBudget - recheckTimeout
-                                else -> remainingBudget
-                            }
-                            withTimeoutOrNull(timeout) {
-                                val parcel = knownByOrder[order.sn]?.singleOrNull()
-                                if (parcel != null && needsPddStationRecheck(parcel, now, force)) {
-                                    val direct = fetchKnownTrace(web, pages, accountId, order, parcel, force)
-                                    if (direct != null) return@withTimeoutOrNull TraceParse(direct)
-                                }
-                                val split = knownByOrder[order.sn].orEmpty()
-                                    .filterNot { it.retired }
-                                    .takeIf { rows -> rows.mapNotNull { it.trackingNo }.distinct().size > 1 }
-                                val linkKey = split?.minOf { it.id }?.let { "$accountId:link:$it" }
-                                val linkIndex = linkKey?.let { cursorStore.getInt(it, 0) } ?: 0
-                                fetchTrace(web, pages, accountId, order, linkIndex) { count ->
-                                    if (linkKey != null && count > 1) {
-                                        cursorStore.edit().putInt(linkKey, (linkIndex + 1) % count).apply()
-                                    }
-                                }
-                            } ?: run {
-                                web.stopLoading()
-                                TraceParse(null)
-                            }
+                            fetchTrace(web, pages, accountId, order)
                         } catch (t: Throwable) {
                             if (t is kotlinx.coroutines.CancellationException) throw t
                             Slog.w(TAG, t) { "trace failed ${Slog.mask(order.sn)}" }
                             TraceParse(null)
                         }
                     }
-                    if (recheck != null) {
-                        val verified = trace.parcel?.takeIf { detail ->
-                            recheck.parcels.any { acceptsPddStationRecheck(it, detail) }
-                        }
-                        if (verified != null) result.add(verified)
-                        if (trace.isReturn && knownByOrder[order.sn]?.size == 1) {
-                            returnSns.add(order.sn)
-                        } else if (verified == null) {
-                            detailsFailed++
-                        }
-                    } else if (trace.isReturn) {
+                    if (trace.isReturn) {
                         /* 退回件：不因为它「还有物流」就塞进在途。 */
-                        if (knownByOrder[order.sn].orEmpty().size <= 1) returnSns.add(order.sn)
-                        else detailsFailed++
+                        returnSns.add(order.sn)
                         Slog.i(TAG) { "return-order sn=${Slog.mask(order.sn)} 不进在途" }
                     } else {
                         val item = trace.parcel ?: fallbackOf(accountId, order)
@@ -412,10 +333,7 @@ object PddFetcher {
                    候选里全是「状态没变、库里已有」的单时 pending=0，一条详情都没抓，
                    旧判定拿 candidates 当分母会误报「0 件详情都没抓到」。
                    detailsFailed 也包含 overflow 的兜底失败，不能拿 detailTargets.size 当分母。 */
-                val archived = (historySns + returnSns + virtualSns).count { sn ->
-                    sn in returnSns || knownByOrder[sn].orEmpty().any { !it.picked && !it.retired }
-                }
-                if (detailBatchFailed(pending.size, result.size, archived)) {
+                if (detailBatchFailed(pending.size, result.size, returnSns.size)) {
                     return@withContext FetchOutcome.Failure(
                         "${detailsFailed} 件详情都没抓到，稍后再试",
                     )
@@ -479,10 +397,6 @@ object PddFetcher {
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT),
         )
         web.webViewClient = object : WebViewClient() {
-            override fun onPageCommitVisible(view: WebView, url: String) {
-                if (isTracePage(url)) pages.trySend(url)
-            }
-
             override fun onPageFinished(view: WebView, url: String) {
                 pages.trySend(url)
             }
@@ -628,20 +542,10 @@ object PddFetcher {
         pages: Channel<String>,
         accountId: String,
         order: OrderHit,
-        logisticsIndex: Int,
-        onLogisticsOpened: (Int) -> Unit,
     ): TraceParse {
         drain(pages)
         web.loadUrl(ORDER_DETAIL + Uri.encode(order.sn))
-        val loaded = withTimeoutOrNull(15_000) {
-            var url = pages.receive()
-            while (isTracePage(url) ||
-                (url.contains("order.html") && belongsToOtherOrder(url, order.sn))
-            ) {
-                url = pages.receive()
-            }
-            url
-        } ?: return TraceParse(null)
+        val loaded = withTimeoutOrNull(15_000) { pages.receive() } ?: return TraceParse(null)
         if (!loaded.contains("order.html")) {
             Slog.w(TAG) { "detail miss ${Slog.mask(order.sn)}: $loaded" }
             return TraceParse(null)
@@ -697,23 +601,15 @@ object PddFetcher {
         var clicked = false
         repeat(4) {
             if (clicked) return@repeat
-            val r = evaluate(web, "$CLICK_LOGISTICS_JS($logisticsIndex)").orEmpty()
+            val r = evaluate(web, CLICK_LOGISTICS_JS).orEmpty()
             Slog.i(TAG) { "click[$it]=$r" }
-            val choices = r.toIntOrNull()
-            if (choices != null && choices > 0) {
-                clicked = true
-                onLogisticsOpened(choices)
-            } else {
-                delay(400)
-            }
+            if (r.startsWith("clicked")) clicked = true else delay(400)
         }
 
         val traceUrl = if (clicked) {
             withTimeoutOrNull(20_000) {
                 var url = pages.receive()
-                while (!isTracePage(url) || belongsToOtherOrder(url, order.sn)) {
-                    url = pages.receive()
-                }
+                while (!url.contains("goods_express.html")) url = pages.receive()
                 url
             }
         } else {
@@ -722,7 +618,8 @@ object PddFetcher {
         }
 
         val parsed = if (traceUrl != null) {
-            val text = readTraceBody(web, traceUrl, order.sn)
+            WebProbe.awaitBody(evaluate = { evaluate(web, it) })
+            val text = evaluate(web, "document.body ? document.body.innerText : ''").orEmpty()
             val tracking = Uri.parse(traceUrl).getQueryParameter("tracking_number").orEmpty()
             Slog.i(TAG) { "trace tracking=${Slog.mask(tracking)} len=${text.length}" }
             /* 物流轨迹正文出现「已退回 / 退件 / 拒收」——退回件，不生成在途包裹。 */
@@ -759,81 +656,6 @@ object PddFetcher {
             ),
         )
     }
-
-    private suspend fun fetchKnownTrace(
-        web: WebView,
-        pages: Channel<String>,
-        accountId: String,
-        order: OrderHit,
-        parcel: Parcel,
-        force: Boolean,
-    ): FetchedParcel? {
-        val tracking = parcel.trackingNo?.takeIf { it.isNotBlank() } ?: return null
-        drain(pages)
-        val url = Uri.parse(TRACK_DETAIL).buildUpon()
-            .appendQueryParameter("order_sn", order.sn)
-            .appendQueryParameter("tracking_number", tracking)
-            .build().toString()
-        val detail = withTimeoutOrNull(if (force) 7_000L else 3_000L) {
-            web.loadUrl(url)
-            var loaded = pages.receive()
-            while (!matchesTracePage(loaded, order.sn, tracking) && !looksLikeLogin(loaded)) {
-                loaded = pages.receive()
-            }
-            if (!matchesTracePage(loaded, order.sn, tracking)) return@withTimeoutOrNull null
-            val text = readTraceBody(web, loaded, order.sn, requireTimedEvent = true)
-            if (isReturnOrRefundTrace(text)) return@withTimeoutOrNull null
-            TraceParser.parse(
-                Platform.PDD, accountId, order.sn, tracking, text, System.currentTimeMillis(), order.goods,
-            )?.takeIf { acceptsPddStationRecheck(parcel, it) }
-        }
-        if (detail == null) web.stopLoading()
-        return detail
-    }
-
-    private suspend fun readTraceBody(
-        web: WebView,
-        traceUrl: String,
-        orderSn: String,
-        requireTimedEvent: Boolean = false,
-    ): String {
-        val tracking = Uri.parse(traceUrl).getQueryParameter("tracking_number")
-        var latest = ""
-        val ready = withTimeoutOrNull(5_000L) {
-            latest = readTraceBodyOnce(web, orderSn, tracking)
-            while (!hasTimedPddTrace(latest) && (requireTimedEvent || !isReturnOrRefundTrace(latest))) {
-                delay(150)
-                latest = readTraceBodyOnce(web, orderSn, tracking)
-            }
-            latest
-        }
-        return ready ?: if (requireTimedEvent) "" else latest
-    }
-
-    private suspend fun readTraceBodyOnce(web: WebView, orderSn: String, tracking: String?): String {
-        val document = parseJsJson(evaluate(web, TRACE_DOCUMENT_JS).orEmpty()) ?: return ""
-        if (!matchesTracePage(document.optString("url"), orderSn, tracking)) return ""
-        return document.optString("text")
-    }
-
-    private fun isTracePage(url: String): Boolean {
-        val uri = Uri.parse(url)
-        return uri.scheme == "https" && uri.path == "/goods_express.html" &&
-            uri.host in setOf("mobile.yangkeduo.com", "yangkeduo.com", "mobile.pinduoduo.com", "pinduoduo.com")
-    }
-
-    private fun matchesTracePage(url: String, orderSn: String, tracking: String?): Boolean =
-        isTracePage(url) && !belongsToOtherOrder(url, orderSn) &&
-            (tracking == null || Uri.parse(url).getQueryParameter("tracking_number") == tracking)
-
-    private val TRACE_DOCUMENT_JS = """
-        (function () {
-          return JSON.stringify({url: location.href, text: document.body ? document.body.innerText : ''});
-        })()
-    """.trimIndent()
-
-    private fun belongsToOtherOrder(url: String, orderSn: String): Boolean =
-        Uri.parse(url).getQueryParameter("order_sn")?.takeIf { it.isNotBlank() }?.let { it != orderSn } ?: false
 
     private fun parseJsJson(raw: String): JSONObject? {
         val node = runCatching { JSONTokener(raw).nextValue() }.getOrNull()
@@ -1127,31 +949,23 @@ object PddFetcher {
     """.trimIndent()
 
     private val CLICK_LOGISTICS_JS = """
-        (function (index) {
+        (function () {
           var nodes = Array.prototype.slice.call(document.querySelectorAll('div,span,button,a,p,label'));
-          var exact = [], other = [];
-          function targetOf(node) {
-            return node.closest('[role="button"],button,a') || node;
-          }
+          var best = null, bestH = 1e9;
           for (var i = 0; i < nodes.length; i++) {
             var t = (nodes[i].innerText || '').trim();
             var r = nodes[i].getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) continue;
-            if (/^(查看物流|查物流|物流详情|物流信息|查看全部物流|查看包裹物流)$/.test(t)) {
-              exact.push(nodes[i]);
-            } else if (/^(查看|查询|查看包裹).*物流$/.test(t) && t.length <= 12) {
-              other.push(nodes[i]);
-            }
+            var ok = (t === '查看物流' || t === '查物流' || t === '物流详情' || t === '物流信息' ||
+                      (t.indexOf('物流') >= 0 && t.length <= 12));
+            if (!ok) continue;
+            if (r.height < bestH) { bestH = r.height; best = nodes[i]; }
           }
-          var matches = exact.length ? exact : other;
-          var targets = matches.filter(function (candidate) {
-            return !matches.some(function (child) { return child !== candidate && candidate.contains(child); });
-          }).map(targetOf).filter(function (target, i, all) { return all.indexOf(target) === i; });
-          if (!targets.length) return '0';
-          var target = targets[index % targets.length];
-          try { target.scrollIntoView({ block: 'center' }); } catch (e) {}
+          if (!best) return 'notfound';
+          try { best.scrollIntoView({ block: 'center' }); } catch (e) {}
+          var target = best.closest('[role="button"],button,a') || best;
           target.click();
-          return String(targets.length);
-        })
+          return 'clicked:' + (best.innerText || '').slice(0, 20);
+        })();
     """.trimIndent()
 }

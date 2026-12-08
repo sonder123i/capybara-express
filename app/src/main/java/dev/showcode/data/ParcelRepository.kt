@@ -12,18 +12,13 @@ import androidx.core.content.ContextCompat
 import dev.showcode.R
 import dev.showcode.core.DAY_MS
 import dev.showcode.core.DEFAULT_CLOSING_MINUTE
-import dev.showcode.core.CodeKind
 import dev.showcode.core.Attempt
 import dev.showcode.core.account.AccountSyncAction
-import dev.showcode.core.account.AccountState
-import dev.showcode.core.account.BoundAccount
 import dev.showcode.core.account.FetchedParcel
-import dev.showcode.core.account.Platform
 import dev.showcode.core.account.SkipReason
 import dev.showcode.core.account.isAgedOutTransitRow
 import dev.showcode.core.account.isStaleTransitRow
 import dev.showcode.core.account.planAccountSync
-import dev.showcode.core.isPendingPickup
 import dev.showcode.core.DeepLinkLadder
 import dev.showcode.core.EntryPurpose
 import dev.showcode.core.ExistingParcel
@@ -66,8 +61,6 @@ import dev.showcode.core.planIngest
 import dev.showcode.core.pointKey
 import java.util.Calendar
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineExceptionHandler
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -117,8 +110,6 @@ data class AppData(
     val identityCodes: List<IdentityCode> = emptyList(),
     /** 推过通知的 App。设置页那张开关列表就是它，所以关掉的那些也要留在里面——看不见就没法反悔。 */
     val notifyApps: List<NotifyApp> = emptyList(),
-    val accounts: List<BoundAccount> = emptyList(),
-    val syncingAccountId: String? = null,
     val lastSyncAt: Long? = null,
     /** 短信通道自己的成功时间。轨道上「短信」那一格用它，不能拿 max 冒充。 */
     val lastSmsSyncAt: Long? = null,
@@ -154,10 +145,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
 
     /** 单线程：写库与 [reload] 都在这里排队，任何两次刷新都不会交错。 */
     private val io = Dispatchers.IO.limitedParallelism(1)
-    private val scope = CoroutineScope(SupervisorJob() + io + CoroutineExceptionHandler { _, error ->
-        Slog.failure(TAG, "REPOSITORY_WRITE", "local")
-        Slog.w(TAG, error) { "repository job failed" }
-    })
+    private val scope = CoroutineScope(SupervisorJob() + io)
 
     /**
      * 「用户已点了已取/撤销」但这次点击的 DB 写还没落盘时，先记在这里。
@@ -167,23 +155,13 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
     private data class PendingPick(val picked: Boolean, val at: Long?)
     private val pendingPickLock = Any()
     private val pendingPicks = HashMap<Long, PendingPick>()
-    private val smsBackfillLock = Any()
-    private var smsBackfillJob: Job? = null
 
     private val _data = MutableStateFlow(AppData())
     val data: StateFlow<AppData> = _data.asStateFlow()
 
     val prefs = Prefs(context)
     /** 平台账号的加密存储入口。P2 起登录页只碰这一层，不直接写 DB。 */
-    val accounts = AccountStore(db, io) { current ->
-        _data.update { it.copy(accounts = current) }
-        notifyDataChange()
-    }
-
-    suspend fun setSyncingAccount(id: String?) = withContext(io) {
-        _data.update { it.copy(syncingAccountId = id) }
-        notifyDataChange()
-    }
+    val accounts = AccountStore(db)
 
     /**
      * 临期阈值。frame 锁定「给默认值 + 允许用户调」，设置页那两个滑块改的就是它。
@@ -223,7 +201,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         now = now,
         isXiaomi = Build.MANUFACTURER.equals("xiaomi", true) || Build.MANUFACTURER.equals("redmi", true),
         // 演示数据不落库，所以这里看到的必然是真件：没件可取时「很久没同步」是正常的。
-        hasUnpicked = _data.value.parcels.any { it.isPendingPickup },
+        hasUnpicked = _data.value.parcels.any { !it.picked },
     )
 
     /** 数据或阈值变化后通知外部常驻表面（桌面组件）。批 2 由 widget 注册。 */
@@ -235,14 +213,13 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
 
     /** 短信广播 / 通知监听进来。返回 Job，好让 BroadcastReceiver 用 goAsync() 等它落库。 */
     fun ingest(message: IncomingMessage): Job = scope.launch {
-        val (changed, sourceChanged) = db.inTransaction {
-            val tally = process(message)
-            val sourceChanged = recordNotifySource(message, notable = tally.notable)
-            if (tally.notable) stampSync()
-            tally.notable to sourceChanged
-        }
-        if (changed) reload()
-        else if (sourceChanged) _data.update { it.copy(notifyApps = NotifyApps.sortedForSwitches(db.allNotifyApps())) }
+        // 先判这条消息，再决定要不要记下它的来源——顺序是刻意的，见 recordNotifySource。
+        val tally = process(message)
+        recordNotifySource(message, notable = tally.notable)
+        // 实时收到消息本身就证明收录是活的，所以这里也盖时间戳：
+        // 否则首页会在明明刚进了一条短信时仍然报「可能不是最新」。
+        stampSync()
+        reload()
     }
 
     /**
@@ -260,17 +237,16 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
      * 只对通知渠道生效——SmsReceiver 走同一个入口，把 `1069xxxx` 记成一个 App
      * 会让那张开关列表长出号码来。
      */
-    private fun recordNotifySource(message: IncomingMessage, notable: Boolean): Boolean {
-        if (message.channel != Source.NOTIFICATION) return false
-        val pkg = NotifyApps.normalizePackage(message.sourcePackage) ?: return false
-        if (!notable && !db.knowsNotifyApp(pkg)) return false
+    private fun recordNotifySource(message: IncomingMessage, notable: Boolean) {
+        if (message.channel != Source.NOTIFICATION) return
+        val pkg = NotifyApps.normalizePackage(message.sourcePackage) ?: return
+        if (!notable && !db.knowsNotifyApp(pkg)) return
         db.recordNotifyApp(
             pkg = pkg,
             label = message.sender.ifBlank { pkg },
             forwardsFamily = ownerOfForward(message.sourcePackage) == Owner.FAMILY,
             at = message.receivedAt,
         )
-        return true
     }
 
     fun markPicked(id: Long, at: Long = System.currentTimeMillis()) {
@@ -282,8 +258,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         if (target.picked) return
         /* 先登记 pending，再改内存：publish 读 pending 与这里用同一把锁，
            即便账号同步的 reload 正在写回旧快照，也不会把这张卡闪回。 */
-        val pending = PendingPick(picked = true, at = at)
-        markPendingPick(id, pending)
+        markPendingPick(id, PendingPick(picked = true, at = at))
         _data.update { snapshot ->
             val target = snapshot.parcels.firstOrNull { it.id == id } ?: return@update snapshot
             if (target.picked) return@update snapshot
@@ -298,7 +273,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
             try {
                 db.updateParcel(id, ContentValues().apply { put("picked", 1); put("picked_at", at) })
             } finally {
-                clearPendingPick(id, pending)
+                clearPendingPick(id)
                 reload()
             }
         }
@@ -317,8 +292,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         val current = _data.value.parcels.firstOrNull { it.id == id } ?: return
         if (!current.picked) return
         /* 标记在前，才不会被并发的 reload 盖回「已取」。 */
-        val pending = PendingPick(picked = false, at = null)
-        markPendingPick(id, pending)
+        markPendingPick(id, PendingPick(picked = false, at = null))
         _data.update { snapshot ->
             val target = snapshot.parcels.firstOrNull { it.id == id } ?: return@update snapshot
             if (!target.picked) return@update snapshot
@@ -335,7 +309,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
             try {
                 db.updateParcel(id, ContentValues().apply { put("picked", 0); putNull("picked_at") })
             } finally {
-                clearPendingPick(id, pending)
+                clearPendingPick(id)
                 reload()
             }
         }
@@ -345,10 +319,8 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         synchronized(pendingPickLock) { pendingPicks[id] = value }
     }
 
-    private fun clearPendingPick(id: Long, write: PendingPick) {
-        synchronized(pendingPickLock) {
-            if (pendingPicks[id] === write) pendingPicks.remove(id)
-        }
+    private fun clearPendingPick(id: Long) {
+        synchronized(pendingPickLock) { pendingPicks.remove(id) }
     }
 
     /**
@@ -360,13 +332,8 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
      * 但**故意往回多留 [BACKFILL_OVERLAP_MS]**：短信到达顺序不保证，
      * 只按游标往前走会把迟到的一条永久漏掉。重叠部分由账本挡着，不产生任何写。
      */
-    fun backfillSms(days: Int = 14): Job = synchronized(smsBackfillLock) {
-        smsBackfillJob?.takeIf { it.isActive } ?: scope.launch { readSmsInbox(days) }
-            .also { smsBackfillJob = it }
-    }
-
-    private fun readSmsInbox(days: Int) {
-        if (!hasSmsPermission()) return
+    fun backfillSms(days: Int = 14): Job = scope.launch {
+        if (!hasSmsPermission()) return@launch
         _data.update { it.copy(syncing = true, lastSyncFailed = false) }
         val cursor = db.metaGet(KEY_LAST_INGESTED)?.toLongOrNull() ?: 0L
         val windowStart = System.currentTimeMillis() - days * DAY_MS
@@ -378,15 +345,14 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
             db.inTransaction {
                 context.contentResolver.query(
                     Telephony.Sms.Inbox.CONTENT_URI,
-                    arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE, Telephony.Sms.DATE_SENT),
+                    arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
                     "${Telephony.Sms.DATE} >= ?",
                     arrayOf(since.toString()),
-                    "${Telephony.Sms.DATE} ASC",
+                    "${Telephony.Sms.DATE} DESC",
                 )?.use { c ->
                     val addr = c.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
                     val body = c.getColumnIndexOrThrow(Telephony.Sms.BODY)
                     val date = c.getColumnIndexOrThrow(Telephony.Sms.DATE)
-                    val sent = c.getColumnIndexOrThrow(Telephony.Sms.DATE_SENT)
                     while (c.moveToNext()) {
                         val at = c.getLong(date)
                         if (at > newest) newest = at
@@ -396,30 +362,25 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
                                 body = c.getString(body) ?: "",
                                 receivedAt = at,
                                 channel = Source.SMS,
-                                sentAt = c.getLong(sent),
                             )
                         )
                         added += tally.added
                         updated += tally.updated
                     }
-                } ?: error("SMS inbox did not return a cursor")
-                if (newest > cursor) db.metaPut(KEY_LAST_INGESTED, newest.toString())
-                val completedAt = System.currentTimeMillis()
-                db.pruneUnrecognized(completedAt, DECIDED_TTL_MS, NEW_UNRECOGNIZED_CAP)
-                db.metaPut(KEY_LAST_SMS_SYNC, completedAt.toString())
-                db.metaPut(KEY_LAST_SMS_FAILED, "0")
-                stampSync()
+                }
             }
             true
         }.getOrDefault(false)
 
         if (queryOk) {
+            if (newest > cursor) db.metaPut(KEY_LAST_INGESTED, newest.toString())
+            db.pruneUnrecognized(System.currentTimeMillis(), DECIDED_TTL_MS, NEW_UNRECOGNIZED_CAP)
+            stampSync()
             _data.update { it.copy(syncing = false, lastSyncResult = SyncResult(added, updated, System.currentTimeMillis())) }
         } else {
             // 失败时绝不盖时间戳。旧版无条件 stampSync()，于是权限被厂商悄悄收回之后，
             // 首页那句「可能不是最新」的红条再也不出现——App 在谎报数据是新鲜的。
             _data.update { it.copy(syncing = false, lastSyncFailed = true) }
-            db.metaPut(KEY_LAST_SMS_FAILED, "1")
         }
         reload()
     }
@@ -429,8 +390,9 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
      * 在子屏之间来回切会连着触发，而两次查询用的是同一个游标，第二次什么也读不到，
      * 只会把「正在同步」那句拖成一长串。返回 null = 这一下没发起。
      */
-    fun refreshNow(): Job? = synchronized(smsBackfillLock) {
-        if (!hasSmsPermission() || smsBackfillJob?.isActive == true) null else backfillSms()
+    fun refreshNow(): Job? {
+        if (_data.value.syncing) return null
+        return backfillSms()
     }
 
     /**
@@ -449,45 +411,45 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         raw: String,
         owner: Owner = Owner.SELF,
         resolvesUnrecognizedOf: String? = null,
-    ): Boolean {
-        val stored = saveAndPublish {
-            val key = pointKey(pointName)
-            val values = ContentValues().apply {
-                put("code", code)
-                put("code_kind", CodeKind.PICKUP.name)
-                put("locker_no", lockerNo)
-                put("carrier", context.getString(R.string.manual_import_carrier))
-                put("point_key", key)
-                put("point_name", pointName)
-                put("point_kind", PointKind.STATION.name)
-                put("owner", owner.name)
-                put("source", Source.MANUAL.name)
-                put("received_at", System.currentTimeMillis())
-                putNull("free_until_at")
-                put("closes_at_minute", DEFAULT_CLOSING_MINUTE[PointKind.STATION])
-                put("raw", raw)
-            }
-            // 已有同码同点的未取件：更新那一条（补上的柜号、归属都要生效），而不是再插一条。
-            val candidates = db.findParcelCandidates(code, key, null).filter { !it.picked && it.codeKind != CodeKind.SUFFIX }
-            val existing = candidates.singleOrNull { it.trackingNo.isNullOrBlank() } ?: candidates.singleOrNull()
-            val saved = if (existing != null) {
-                db.updateParcel(existing.id, values)
-            } else {
-                values.put("picked", 0)
-                db.insertParcel(values) > 0
-            }
-            if (saved) {
-                // 提取成功就是把这条未识别**解决**掉，不是把它删掉。删掉的话下一次刷新
-                // 同一条短信又被读进来，用户会看到自己刚处理完的那条原样回来。
-                resolvesUnrecognizedOf?.let { body ->
-                    db.resolveUnrecognizedByBody(body, System.currentTimeMillis())
-                }
-                stampSync()
-            }
-            saved
+    ): Boolean = withContext(io) {
+        val key = pointKey(pointName)
+        val values = ContentValues().apply {
+            put("code", code)
+            put("locker_no", lockerNo)
+            put("carrier", context.getString(R.string.manual_import_carrier))
+            put("point_key", key)
+            put("point_name", pointName)
+            put("point_kind", PointKind.STATION.name)
+            put("owner", owner.name)
+            put("source", Source.MANUAL.name)
+            put("received_at", System.currentTimeMillis())
+            putNull("free_until_at")
+            put("closes_at_minute", DEFAULT_CLOSING_MINUTE[PointKind.STATION])
+            put("raw", raw)
         }
-        if (stored) runCatching { PickupReminder.schedule(context) }
-        return stored
+        // 已有同码同点的未取件：更新那一条（补上的柜号、归属都要生效），而不是再插一条。
+        val existing = db.findParcelForUpdate(code, key)?.takeIf { !it.picked }
+        val stored = if (existing != null) {
+            db.updateParcel(existing.id, values)
+            true
+        } else {
+            values.put("picked", 0)
+            db.insertParcel(values) > 0
+        }
+        if (stored) {
+            // 提取成功就是把这条未识别**解决**掉，不是把它删掉。删掉的话下一次刷新
+            // 同一条短信又被读进来，用户会看到自己刚处理完的那条原样回来。
+            resolvesUnrecognizedOf?.let { body ->
+                db.resolveUnrecognizedByBody(body, System.currentTimeMillis())
+            }
+            stampSync()
+            reload()
+            /* 手动录进一条 = 这个用户的链路里有平台**根本不推送**——盲区在这一刻才被证实。
+               闹钟在这里挂，而不是只在启动时挂：用户可能装完 App 三个月才第一次手动录，
+               那时候该开始提醒他，而不等他下次重启手机。 */
+            PickupReminder.schedule(context)
+        }
+        stored
     }
 
     /** 出现过的收录来源。`db` 是本类私有的，提醒功能要问的是这件事，不是那张表。 */
@@ -526,16 +488,16 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
      *   默认 false，所以刷新重放那条防线一个字都没动。
      */
     private fun process(message: IncomingMessage, forceReplay: Boolean = false): IngestTally {
-        val fingerprint = messageFingerprint(message)
-        if (!forceReplay && db.isMessageSeen(fingerprint)) return IngestTally(0, 0, notable = false)
-        if (db.isSenderMuted(muteKey(message.sender)) || !NotifyApps.admits(message, db.disabledNotifyPackages())) {
-            return IngestTally(0, 0, notable = false)
-        }
+        val fingerprint = messageFingerprint(message.channel, message.sender, message.body)
         val outcome = PickupCodeParser.parse(message, enabledRules())
         val plan = planIngest(
             message = message,
             outcome = outcome,
             fingerprint = fingerprint,
+            alreadySeen = !forceReplay && db.isMessageSeen(fingerprint),
+            senderMuted = db.isSenderMuted(muteKey(message.sender)),
+            appMuted = !NotifyApps.admits(message, db.disabledNotifyPackages()),
+            existingParcels = existingFor(outcome),
             candidates = candidatesFor(outcome),
             unrecognizedState = if (outcome is ParseOutcome.Rejected) {
                 db.unrecognizedState(bodyFingerprint(message.body))
@@ -550,11 +512,10 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         for (action in plan.parcels) {
             when (action) {
                 is ParcelAction.Insert -> {
-                    db.insertParcelOrThrow(parcelValues(action.parsed, message, action.pointKey, unpicked = true))
-                    added++
+                    if (db.insertParcel(parcelValues(action.parsed, message, action.pointKey, unpicked = true)) > 0) added++
                 }
                 is ParcelAction.Update -> {
-                    check(db.updateParcel(action.id, parcelValues(action.parsed, message, action.pointKey, unpicked = false)))
+                    db.updateParcel(action.id, parcelValues(action.parsed, message, action.pointKey, unpicked = false))
                     updated++
                 }
                 // 这条消息说的件已经被取走了。什么都不做，也不记账——
@@ -577,7 +538,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
             UnrecognizedAction.Suppressed, null -> Unit
         }
         if (plan.worthLedgering) db.markMessageSeen(fingerprint, System.currentTimeMillis(), summarize(outcome))
-        return IngestTally(added, updated, notable = plan.worthLedgering || plan.unrecognized is UnrecognizedAction.Insert)
+        return IngestTally(added, updated, notable = plan.worthLedgering)
     }
 
     /**
@@ -588,6 +549,17 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
      * 的答案——见 [recordNotifySource]。
      */
     private data class IngestTally(val added: Int, val updated: Int, val notable: Boolean)
+
+    /** 把裁决要用的「库里已有哪些同码同点的行」取出来。取数归 Repository，判断归 core。 */
+    private fun existingFor(outcome: ParseOutcome): Map<Pair<String, String>, ExistingParcel> {
+        if (outcome !is ParseOutcome.Parsed) return emptyMap()
+        return buildMap {
+            outcome.parcels.forEach { parsed ->
+                val key = pointKey(parsed.pointName)
+                db.findParcelForUpdate(parsed.code, key)?.let { put(parsed.code to key, it) }
+            }
+        }
+    }
 
     /**
      * 候选行：同运单号、或同点的后五位。短信行（真取件码）与账号行（后五位/空码）
@@ -601,8 +573,8 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
     }
 
     /** 账号同步匹配必须看见退休行，否则平台重新给出这件时找不回原行。 */
-    suspend fun parcelsForAccountSync(accountId: String): List<Parcel> =
-        withContext(io) { db.parcelsForAccount(accountId) }
+    suspend fun parcelsForAccountSync(): List<Parcel> =
+        withContext(io) { db.allParcels(includeRetired = true) }
 
     /**
      * 单件提前落库：只写这一件，不退休、不写账号同步章。
@@ -613,31 +585,20 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
      */
     suspend fun applyFetchedNow(accountId: String, item: FetchedParcel, at: Long): EarlyWrite =
         withContext(io) {
-            val (verdict, parcel) = db.inTransaction {
-                if (!db.isAccountEnabled(accountId)) return@inTransaction EarlyWrite.SKIPPED to null
-                when (val action = planAccountSync(listOf(item), db.accountParcelCandidates(item)).single()) {
-                    is AccountSyncAction.Insert -> {
-                        val id = db.insertParcelOrThrow(accountInsertValues(action, at))
-                        EarlyWrite.INSERTED to checkNotNull(db.parcel(id))
-                    }
-                    is AccountSyncAction.Update -> {
-                        check(db.updateParcel(action.id, accountUpdateValues(action, at)))
-                        EarlyWrite.UPDATED to checkNotNull(db.parcel(action.id))
-                    }
-                    is AccountSyncAction.Skip -> EarlyWrite.SKIPPED to null
+            val action = planAccountSync(listOf(item), db.allParcels(includeRetired = true))
+                .firstOrNull() ?: return@withContext EarlyWrite.FAILED
+            val verdict = when (action) {
+                is AccountSyncAction.Insert -> {
+                    val id = db.insertParcel(accountInsertValues(action, at))
+                    if (id > 0) EarlyWrite.INSERTED else EarlyWrite.FAILED
                 }
-            }
-            if (parcel != null) {
-                synchronized(pendingPickLock) {
-                    val pending = pendingPicks[parcel.id]
-                    val row = if (pending == null) parcel
-                    else parcel.copy(picked = pending.picked, pickedAt = pending.at)
-                    _data.update { snapshot ->
-                        snapshot.copy(parcels = snapshot.parcels.filterNot { it.id == row.id } + row)
-                    }
+                is AccountSyncAction.Update -> {
+                    db.updateParcel(action.id, accountUpdateValues(action, at))
+                    EarlyWrite.UPDATED
                 }
-                notifyDataChange()
+                is AccountSyncAction.Skip -> EarlyWrite.SKIPPED
             }
+            if (verdict == EarlyWrite.INSERTED || verdict == EarlyWrite.UPDATED) reload()
             Slog.i(TAG) {
                 "early-write sn=${Slog.mask(item.orderSn)} tracking=${Slog.mask(item.trackingNo)} " +
                     "stage=${item.stage} verdict=$verdict account=$accountId"
@@ -652,61 +613,57 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
      * ContentValues 并 reload。插入撞唯一约束返回 -1 不抛——同一个件两路报道是常态。
      */
     suspend fun applyAccountSync(
-        items: List<FetchedParcel>,
+        actions: List<AccountSyncAction>,
         at: Long,
-        accountId: String,
+        accountId: String = "",
         historyOrderSns: List<String> = emptyList(),
         seenOrderSns: Set<String> = emptySet(),
         /** 确认不是包裹的订单（卡券/虚拟商品）：退休旧卡，但不计入跳过统计。 */
         retireOrderSns: List<String> = emptyList(),
-        earlyAdded: Int,
-        earlyUpdated: Int,
-        detailsFailed: Int,
-        fallbackCount: Int,
-    ): AccountSyncResult? = withContext(io) {
-        var added = earlyAdded
-        var updated = earlyUpdated
+    ): AccountSyncResult = withContext(io) {
+        var added = 0
+        var updated = 0
         var history = 0
         var noTracking = 0
         var noPoint = 0
         var noCode = 0
 
-        var snapshot: AppData? = null
-        val result = db.inTransaction {
-            if (!db.isAccountEnabled(accountId)) return@inTransaction null
-            val live = db.parcelsForAccount(accountId).filter { !it.retired && !it.picked }
-            val historyTargets = if (historyOrderSns.isEmpty()) {
-                emptyList()
-            } else {
-                live.filter {
-                    it.source == Source.ACCOUNT && it.accountId == accountId && it.orderSn in historyOrderSns
-                }
+        // 退休目标只看没退休的活行；用库里最新的一份，避免内存快照落后于上一次写入。
+        val live = db.allParcels(includeRetired = true).filter { !it.retired && !it.picked }
+        val historyTargets = if (historyOrderSns.isEmpty()) {
+            emptyList()
+        } else {
+            live.filter {
+                it.source == Source.ACCOUNT && it.accountId == accountId && it.orderSn in historyOrderSns
             }
-            // 空集说明这次抓取不完整（连待收货都没读到），不做任何退休，宁可留着。
-            val strayTargets = if (seenOrderSns.isEmpty()) {
-                emptyList()
-            } else {
-                live.filter { isStaleTransitRow(it, accountId, seenOrderSns) }
+        }
+        // 空集说明这次抓取不完整（连待收货都没读到），不做任何退休，宁可留着。
+        val strayTargets = if (seenOrderSns.isEmpty()) {
+            emptyList()
+        } else {
+            live.filter { isStaleTransitRow(it, accountId, seenOrderSns) }
+        }
+        /* 卡券/虚拟商品不是包裹：库里同号的旧卡退休，但不计入「跳过」
+           （那不是漏抓，是被误收进来的非包裹件）。 */
+        val nonParcelTargets = if (retireOrderSns.isEmpty()) {
+            emptyList()
+        } else {
+            live.filter {
+                it.source == Source.ACCOUNT && it.accountId == accountId && it.orderSn in retireOrderSns
             }
-            /* 卡券/虚拟商品不是包裹：库里同号的旧卡退休，但不计入「跳过」
-               （那不是漏抓，是被误收进来的非包裹件）。 */
-            val nonParcelTargets = if (retireOrderSns.isEmpty()) {
-                emptyList()
-            } else {
-                live.filter {
-                    it.source == Source.ACCOUNT && it.accountId == accountId && it.orderSn in retireOrderSns
-                }
-            }
-            /* 放太久的在途幽灵：翻页永远翻不到、平台也不再返回的老单，靠年龄收掉。
-               不依赖 seenOrderSns 是否完整——拼多多的翻页经常给不出「没有下一页」的信号，
-               而这些单（如九月的单到十一月）在「在途」里挂几个月本身就说明该退休了。 */
-            val claimedIds = (historyTargets + strayTargets + nonParcelTargets).map { it.id }.toSet()
-            val agedTargets = live.filter {
-                it.id !in claimedIds && isAgedOutTransitRow(it, accountId, at)
-            }
+        }
+        /* 放太久的在途幽灵：翻页永远翻不到、平台也不再返回的老单，靠年龄收掉。
+           不依赖 seenOrderSns 是否完整——拼多多的翻页经常给不出「没有下一页」的信号，
+           而这些单（如九月的单到十一月）在「在途」里挂几个月本身就说明该退休了。 */
+        val claimedIds = (historyTargets + strayTargets + nonParcelTargets).map { it.id }.toSet()
+        val agedTargets = live.filter {
+            it.id !in claimedIds && isAgedOutTransitRow(it, accountId, at)
+        }
 
-            /* 退休与本次合并必须同一个事务：否则一次失败会留下「退了但没写回」的中间态，
-               而退休行只能靠下一次同步自愈。刷新快照也在事务内读，写完到展示之间没有空窗。 */
+        /* 退休与本次合并必须同一个事务：否则一次失败会留下「退了但没写回」的中间态，
+           而退休行只能靠下一次同步自愈。刷新快照也在事务内读，写完到展示之间没有空窗。 */
+        var snapshot: AppData? = null
+        db.inTransaction {
             historyTargets.forEach { db.updateParcel(it.id, retireValues()) }
             strayTargets.forEach {
                 Slog.i(TAG) {
@@ -729,16 +686,14 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
                 db.updateParcel(it.id, retireValues())
             }
             history += historyTargets.size + strayTargets.size + agedTargets.size
-            // 逐件在事务内重新匹配，先处理有运单号的件。后面的件能看到本批已写入的身份。
-            items.sortedBy { it.trackingNo.isBlank() }.forEach { item ->
-                val action = planAccountSync(listOf(item), db.accountParcelCandidates(item)).single()
+            actions.forEach { action ->
                 when (action) {
                     is AccountSyncAction.Insert -> {
-                        db.insertParcelOrThrow(accountInsertValues(action, at))
-                        added++
+                        val id = db.insertParcel(accountInsertValues(action, at))
+                        if (id > 0) added++
                     }
                     is AccountSyncAction.Update -> {
-                        check(db.updateParcel(action.id, accountUpdateValues(action, at)))
+                        db.updateParcel(action.id, accountUpdateValues(action, at))
                         updated++
                     }
                     is AccountSyncAction.Skip -> when (action.reason) {
@@ -753,18 +708,10 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
             /* 账号同步也是一个「数据刚刚是新的」通道。单独一个键，才能和短信收录区分开；
                桌面组件与首页读两者里最近的一次（见 [buildData]）。 */
             db.metaPut(KEY_LAST_ACCOUNT_SYNC, at.toString())
-            val completed = AccountSyncResult(
-                added, updated, history, noTracking, noPoint, noCode, at, detailsFailed, fallbackCount,
-            )
-            db.updateAccountState(
-                accountId, AccountState.ACTIVE, at, syncSuccessMessage(completed), failureAt = null,
-                partial = detailsFailed > 0 || fallbackCount > 0,
-            )
             snapshot = buildData()
-            completed
         }
         snapshot?.let { publish(it) }
-        result
+        AccountSyncResult(added, updated, history, noTracking, noPoint, noCode, at)
     }
 
     /**
@@ -817,7 +764,6 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         ContentValues().apply {
             put("code", action.code)
             put("code_kind", action.codeKind.name)
-            action.item.lockerNo?.let { put("locker_no", it) }
             put("stage", action.stage.name)
             put("point_key", action.pointKey)
             put("point_name", action.pointName)
@@ -849,8 +795,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
     private fun parcelValues(parsed: ParsedParcel, message: IncomingMessage, pointKey: String, unpicked: Boolean) =
         ContentValues().apply {
             put("code", parsed.code)
-            put("code_kind", CodeKind.PICKUP.name)
-            parsed.lockerNo?.let { put("locker_no", it) }
+            put("locker_no", parsed.lockerNo)
             put("carrier", parsed.carrier)
             put("point_key", pointKey)
             put("point_name", parsed.pointName)
@@ -957,17 +902,18 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
      * 如果它只对以后的短信生效，这一屏就白做了一次。两段排在同一条串行 scope 上，
      * 所以重判读到的必然是刚存进去的那条规则。
      */
-    suspend fun addParseRule(pattern: String, pointName: String, lockerNo: String?): Boolean = saveAndPublish {
-        if (ParseRules.validate(pattern, pointName, db.allRules().size) != null) return@saveAndPublish false
+    suspend fun addParseRule(pattern: String, pointName: String, lockerNo: String?): Boolean {
+        if (ParseRules.validate(pattern, pointName, db.allRules().size) != null) return false
         val id = db.insertRule(
             pattern.trim(),
             pointName.trim(),
             lockerNo?.trim()?.takeIf { it.isNotEmpty() },
             System.currentTimeMillis(),
         )
-        if (id <= 0) return@saveAndPublish false
+        if (id <= 0) return false
         reprocessUnrecognized()
-        true
+        reload()
+        return true
     }
 
     /**
@@ -1042,7 +988,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         dynamic: Boolean,
         note: String?,
         appPackage: String?,
-    ): Boolean = saveAndPublish {
+    ): Boolean {
         if (IdentityCodes.validate(
                 label = label,
                 value = value,
@@ -1052,7 +998,7 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
                 existingCount = db.allIdentityCodes().size,
             ) != null
         ) {
-            return@saveAndPublish false
+            return false
         }
         val id = db.insertIdentityCode(
             label = label.trim(),
@@ -1065,20 +1011,9 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
             appPackage = appPackage?.trim()?.takeIf { it.isNotEmpty() },
             at = System.currentTimeMillis(),
         )
-        id > 0
-    }
-
-    private suspend fun saveAndPublish(write: () -> Boolean): Boolean = withContext(io) {
-        val snapshot = try {
-            db.inTransaction { if (write()) buildData() else null }
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (error: Exception) {
-            Slog.w(TAG, error) { "could not save changes" }
-            null
-        }
-        snapshot?.let(::publish)
-        snapshot != null
+        if (id <= 0) return false
+        reload()
+        return true
     }
 
     /**
@@ -1143,11 +1078,20 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         purpose: EntryPurpose = EntryPurpose.IDENTITY,
     ): LaunchOutcome = OfficialAppLauncher.open(context, packageName, purpose)
 
-    /** 查取件信息走已知平台的待取或订单入口。打开失败时由当前页给出提示。 */
-    fun openParcelLookup(platform: Platform): LaunchOutcome =
+    /**
+     * 「去淘宝查询」：落到淘宝的「待取 / 我的快递」列表页（比身份码页浅一层），
+     * 让用户把已复制的单号粘进去搜；**不是**落到身份码那一页。
+     *
+     * 用途必须显式传 [EntryPurpose.PENDING]：淘宝的身份码页与待取页是两条不同的链，
+     * 走成 IDENTITY 会把「查快递」的人扔进「我是谁」那张码的页面上（改造前正是如此）。
+     *
+     * 不走浏览器兜底——没装淘宝时用户要的是「单号已复制，去淘宝粘贴搜索」，
+     * 不是被扔进一个还要自己找登录的网页。
+     */
+    fun openTaobaoLookup(): LaunchOutcome =
         OfficialAppLauncher.open(
             context = context,
-            packageName = DeepLinkLadder.packageForPlatform(platform.id),
+            packageName = DeepLinkLadder.TAOBAO,
             purpose = EntryPurpose.PENDING,
             allowWebFallback = false,
         )
@@ -1182,15 +1126,11 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
            否则「读快照 → 用户点击 → 写回旧快照」这一小段仍可能把卡片闪回一帧。 */
         synchronized(pendingPickLock) {
             val (patched, delta) = applyPending(snapshot.parcels, System.currentTimeMillis())
-            _data.value = if (patched === snapshot.parcels) snapshot else snapshot.copy(
+            _data.value = if (delta == 0) snapshot else snapshot.copy(
                 parcels = patched,
                 monthlyPicked = (snapshot.monthlyPicked + delta).coerceAtLeast(0),
             )
         }
-        notifyDataChange()
-    }
-
-    private fun notifyDataChange() {
         runCatching { onDataChange?.invoke() }
     }
 
@@ -1225,9 +1165,12 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
         val monthStart = startOfCurrentMonth(now)
         val muted = db.allMutedSenders().toSet()
         val previous = _data.value
+        /* 点击的写盘还在排队时，DB 里仍是旧值；用 [pendingPicks] 盖住它，
+           别让一次并发 reload 把「已取」闪回成未取。 */
+        val (parcels, pickedDelta) = applyPending(db.allParcels(), now)
         return AppData(
             loaded = true,
-            parcels = db.allParcels(),
+            parcels = parcels,
             // 被屏蔽发件人的那些仍然在库里，只是不显示——所以「恢复」能原样拿回来。
             unrecognized = db.allUnrecognized().filterNot { muteKey(it.sender) in muted },
             aliases = db.allAliases().associateBy { it.aliasKey },
@@ -1236,19 +1179,17 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
             rules = db.allRules(),
             identityCodes = db.allIdentityCodes(),
             notifyApps = NotifyApps.sortedForSwitches(db.allNotifyApps()),
-            accounts = db.accounts(),
-            syncingAccountId = previous.syncingAccountId,
             /* 「任一通道最近成功」：短信收录与账号同步各盖一个键，
                这里取较新的那次。账号同步成功但短信一直没来，也不会永远显示「可能过期」。 */
             lastSyncAt = maxOf(
                 db.metaGet(KEY_LAST_SYNC)?.toLongOrNull() ?: 0L,
                 db.metaGet(KEY_LAST_ACCOUNT_SYNC)?.toLongOrNull() ?: 0L,
             ).takeIf { it > 0L },
-            lastSmsSyncAt = db.metaGet(KEY_LAST_SMS_SYNC)?.toLongOrNull(),
+            lastSmsSyncAt = (db.metaGet(KEY_LAST_SYNC)?.toLongOrNull() ?: 0L).takeIf { it > 0L },
             syncing = false,
             lastSyncResult = previous.lastSyncResult,
-            lastSyncFailed = db.metaGet(KEY_LAST_SMS_FAILED) == "1",
-            monthlyPicked = db.countPickedSince(monthStart),
+            lastSyncFailed = previous.lastSyncFailed,
+            monthlyPicked = (db.countPickedSince(monthStart) + pickedDelta).coerceAtLeast(0),
             lastPickupAt = db.lastPickupAt(),
         )
     }
@@ -1265,8 +1206,6 @@ class ParcelRepository(private val context: Context, private val db: ShowCodeDb)
     private companion object {
         const val TAG = "ParcelRepository"
         const val KEY_LAST_SYNC = "last_sync_at"
-        const val KEY_LAST_SMS_SYNC = "last_sms_sync_at"
-        const val KEY_LAST_SMS_FAILED = "last_sms_failed"
 
         /** 账号同步成功的独立章。和短信收录分开记，组件/首页取两者较新的那个。 */
         const val KEY_LAST_ACCOUNT_SYNC = "last_account_sync_at"

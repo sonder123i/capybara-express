@@ -2,8 +2,6 @@ package dev.showcode.data.fetch
 
 import android.net.Uri
 import android.webkit.CookieManager
-import dev.showcode.core.account.Platform
-import dev.showcode.core.account.Session
 
 /**
  * 按 host 清理抓取会话，而不是 `removeAllCookies`。
@@ -16,16 +14,6 @@ import dev.showcode.core.account.Session
  * 同时给父域补一条过期指令，覆盖 `Domain=.xxx.com` 写下的 cookie。
  */
 internal object FetcherCookies {
-
-    fun snapshot(urls: Collection<String>, platform: Platform): String? {
-        val cm = CookieManager.getInstance()
-        val values = LinkedHashMap<String, String>()
-        for (url in urls) {
-            val raw = runCatching { cm.getCookie(url) }.getOrNull()
-            values.putAll(Session.parse(raw).values)
-        }
-        return Session(values).takeIf { it.has(platform) }?.header()
-    }
 
     fun clear(hosts: Collection<String>) {
         val cm = CookieManager.getInstance()

@@ -1,5 +1,0 @@
-· Open the exact parcel you tapped. Search, filters, and scroll position are restored when you return.
-· Open the linked platform's pickup or orders page for parcels without a pickup code.
-· Fix split shipments being merged, tracking suffixes masking pickup codes, and repeated SMS text causing missed parcels.
-· Refresh faster with per-account sync intervals, clearer partial sync status, and improved session handling.
-· Recheck stale Pinduoduo pickup cards and archive collected parcels by tracking number.

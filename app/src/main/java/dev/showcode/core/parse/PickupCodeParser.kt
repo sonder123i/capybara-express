@@ -24,8 +24,6 @@ data class IncomingMessage(
      * 拿 label 当判据的后果是用户关掉了 A，实际被静音的是改了名的 B。
      */
     val sourcePackage: String? = null,
-    /** 短信发送时间。实时广播和收件箱可用它确认是同一次投递。 */
-    val sentAt: Long? = null,
 )
 
 /** 解析成功产物，尚未落库（不含 id、pointKey 等派生字段）。 */

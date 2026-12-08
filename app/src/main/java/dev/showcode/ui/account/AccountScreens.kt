@@ -64,7 +64,6 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.showcode.R
 import dev.showcode.core.Slog
 import dev.showcode.core.account.AccountState
-import dev.showcode.core.account.displaySyncResult
 import dev.showcode.core.account.BoundAccount
 import dev.showcode.core.account.Platform
 import dev.showcode.core.account.Session
@@ -245,8 +244,7 @@ private fun AccountCard(
             account.state == AccountState.EXPIRED -> stringResource(R.string.account_expired) to UrgencyDueSoon
             account.state == AccountState.BROKEN -> stringResource(R.string.account_broken) to UrgencyDueSoon
             syncing -> stringResource(R.string.account_syncing, platform.label) to InkMuted
-            else -> (account.lastSyncResult?.let { displaySyncResult(it, account.lastSyncPartial) }
-                ?: stringResource(R.string.account_bound_meta)) to InkMuted
+            else -> (account.lastSyncResult ?: stringResource(R.string.account_bound_meta)) to InkMuted
         }
         Text(
             text = line,

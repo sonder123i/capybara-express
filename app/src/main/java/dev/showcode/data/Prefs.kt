@@ -117,6 +117,14 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putBoolean(KEY_GLASS_SESSION_USED, value).apply()
 
     /**
+     * 最近一次「瞬时失败」的时刻（断网/超时/5xx/结构异常）。0 = 没有待退避的失败。
+     * 自动同步据此退避：失败不推进 last_sync_at，但不能因此每次回前台都重撞一次。
+     */
+    var lastTransientFailureAt: Long
+        get() = sp.getLong(KEY_LAST_TRANSIENT_FAILURE, 0L)
+        set(value) = sp.edit().putLong(KEY_LAST_TRANSIENT_FAILURE, value).apply()
+
+    /**
      * 启动时要不要查一次更新。默认开：6 小时最多一次，且只问公开的 Release API。
      * 关掉之后更新只剩设置页那颗手动按钮——不是「隐藏」，是真的一个请求都不发。
      */
@@ -163,6 +171,7 @@ class Prefs(context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_GLASS_BAR_ON = "glass_bar_on"
         private const val KEY_GLASS_SESSION_USED = "glass_session_used"
+        private const val KEY_LAST_TRANSIENT_FAILURE = "last_transient_failure_at"
         private const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
         private const val KEY_LAUNCH_COUNT = "launch_count"
         private const val KEY_STAR_DISMISSALS = "star_prompt_dismissals"

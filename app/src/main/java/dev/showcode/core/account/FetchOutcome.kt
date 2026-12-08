@@ -4,7 +4,7 @@ package dev.showcode.core.account
  * 失败的两类。判据只看证据形状，不看平台名：
  *
  * - [AUTH]：页面/接口把我们带到登录页或通行证（URL 有 login/passport），
- *   或订单来源明确回了 401、会话失效标记。只有这一类才置 `EXPIRED`。
+ *   或明确回了 401/403、会话失效标记。只有这一类才置 `EXPIRED`。
  * - [TRANSIENT]：断网、超时、5xx、页面结构看不懂、脚本没响应。
  *   账号保持原状态，过一会儿再试就行。
  */
@@ -56,11 +56,11 @@ internal fun allDetailsFailed(attempted: Int, failed: Int): Boolean =
     attempted >= 2 && failed >= attempted
 
 /**
- * 详情批次是否真的失败：尝试过至少一单，且既没有包裹结果也没有可归档的本地记录。
+ * 详情批次是否真的失败：必须**尝试过**至少一单，且没有任何包裹结果、也没有识别出退回单。
  *
  * attempted=0 时必须返回 false：候选可能全是「状态没变、库里已有」的单，
  * 这一轮一条详情都没抓。拿 candidates 当分母会误报「0 件详情都没抓到」，
  * 把一次正常的「没有新件」变成同步失败。
  */
-internal fun detailBatchFailed(attempted: Int, parcels: Int, archived: Int): Boolean =
-    attempted > 0 && parcels == 0 && archived == 0
+internal fun detailBatchFailed(attempted: Int, parcels: Int, returns: Int): Boolean =
+    attempted > 0 && parcels == 0 && returns == 0

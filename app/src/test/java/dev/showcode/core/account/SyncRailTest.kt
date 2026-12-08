@@ -45,21 +45,6 @@ class SyncRailTest {
     ) = syncRailState(accounts, sms, syncingAccountId, progress, now)
 
     @Test
-    fun `新鲜和停用的账号不能盖住另一家的部分同步`() {
-        val state = rail(
-            accounts = listOf(
-                account(Platform.JD),
-                account(Platform.TB).copy(lastSyncPartial = true),
-                account(Platform.PDD, enabled = false, state = AccountState.EXPIRED),
-            ),
-            sms = sms(enabled = false),
-        )
-        assertEquals(listOf("淘宝"), state.incompleteLabels)
-        assertTrue(state.needsLoginLabels.isEmpty())
-        assertEquals(ChannelAction.RETRY, state.channels.first { it.kind == ChannelKind.TB }.action)
-    }
-
-    @Test
     fun `四条通道齐全时按固定顺序 - 短信在前`() {
         val state = rail(
             accounts = listOf(

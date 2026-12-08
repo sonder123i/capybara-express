@@ -3,14 +3,11 @@ package dev.showcode.data
 import dev.showcode.core.account.AccountState
 import dev.showcode.core.account.FailureKind
 import dev.showcode.core.account.FetchOutcome
-import dev.showcode.core.account.Platform
 import dev.showcode.core.account.SYNC_OK_PREFIX
 import dev.showcode.core.account.allDetailsFailed
 import dev.showcode.core.account.detailBatchFailed
-import dev.showcode.core.account.fallbackFetchedParcel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -24,18 +21,9 @@ import org.junit.Test
 class AccountSyncTest {
 
     @Test
-    fun earlyWritesOfSplitParcelsUseSeparateKeys() {
-        val order = checkNotNull(fallbackFetchedParcel(Platform.PDD, "pdd", "order", "待取件", null, 1L))
-        val first = order.copy(trackingNo = "TRACK-1")
-        val second = order.copy(trackingNo = "TRACK-2")
-        assertNotEquals(earlyKeyOf(first), earlyKeyOf(second))
-        assertNotEquals(earlyKeyOf(order), earlyKeyOf(first))
-    }
-
-    @Test
     fun authFailureExpiresTheAccount() {
         val decision = decideSync(
-            FetchOutcome.Failure("订单页返回 HTTP 401", FailureKind.AUTH),
+            FetchOutcome.Failure("订单页返回 HTTP 403", FailureKind.AUTH),
         )
         assertTrue(decision is SyncDecision.Failed)
         val failed = decision as SyncDecision.Failed
@@ -170,12 +158,12 @@ class AccountSyncTest {
      */
     @Test
     fun noAttemptedDetailIsNotABatchFailure() {
-        assertFalse(detailBatchFailed(attempted = 0, parcels = 0, archived = 0))
+        assertFalse(detailBatchFailed(attempted = 0, parcels = 0, returns = 0))
         /* 单件也确实尝试过、且一件都没拼出来：算批次失败，不能退回「成功·没新件」。 */
-        assertTrue(detailBatchFailed(attempted = 1, parcels = 0, archived = 0))
-        assertTrue(detailBatchFailed(attempted = 3, parcels = 0, archived = 0))
-        assertFalse(detailBatchFailed(attempted = 3, parcels = 1, archived = 0))
-        assertFalse(detailBatchFailed(attempted = 3, parcels = 0, archived = 1))
+        assertTrue(detailBatchFailed(attempted = 1, parcels = 0, returns = 0))
+        assertTrue(detailBatchFailed(attempted = 3, parcels = 0, returns = 0))
+        assertFalse(detailBatchFailed(attempted = 3, parcels = 1, returns = 0))
+        assertFalse(detailBatchFailed(attempted = 3, parcels = 0, returns = 1))
     }
 
     @Test

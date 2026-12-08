@@ -24,7 +24,6 @@ class SmsReceiver : BroadcastReceiver() {
             body = parts.joinToString("") { it.displayMessageBody ?: "" },
             receivedAt = first.timestampMillis.takeIf { it > 0 } ?: System.currentTimeMillis(),
             channel = Source.SMS,
-            sentAt = first.timestampMillis,
         )
         // 广播进程随时可能被杀，用 goAsync() 撑到落库完成，否则「什么都没做码就出现」会偶发失效。
         val pending = goAsync()

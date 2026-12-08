@@ -13,7 +13,6 @@ object WidgetNav {
 
     const val EXTRA_ROUTE = "sc_route"
     const val EXTRA_POINT_KEY = "sc_point_key"
-    const val EXTRA_PARCEL_ID = "sc_parcel_id"
 
     /** 划词入口带进来的那段原文。只预填，不落库——落库仍然要用户按「保存」那一下。 */
     const val EXTRA_TEXT = "sc_text"
@@ -34,8 +33,6 @@ object WidgetNav {
     fun routeOf(intent: Intent?): String? = intent?.getStringExtra(EXTRA_ROUTE)
 
     fun pointKeyOf(intent: Intent?): String? = intent?.getStringExtra(EXTRA_POINT_KEY)
-
-    fun parcelIdOf(intent: Intent?): Long? = intent?.getLongExtra(EXTRA_PARCEL_ID, 0L)?.takeIf { it > 0 }
 
     fun textOf(intent: Intent?): String? = intent?.getStringExtra(EXTRA_TEXT)
 

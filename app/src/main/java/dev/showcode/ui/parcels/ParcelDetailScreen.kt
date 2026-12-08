@@ -48,7 +48,6 @@ import androidx.compose.ui.unit.dp
 import dev.showcode.R
 import dev.showcode.core.CodeKind
 import dev.showcode.core.LaunchOutcome
-import dev.showcode.core.account.Platform
 import dev.showcode.core.Parcel
 import dev.showcode.core.Stage
 import dev.showcode.core.account.StageMachine
@@ -58,9 +57,7 @@ import dev.showcode.ui.copyCode
 import dev.showcode.ui.navBarClearance
 import dev.showcode.ui.performTrackingLookup
 import dev.showcode.ui.relativeTimeText
-import dev.showcode.ui.onsite.PickupLookup
-import dev.showcode.ui.onsite.pickupLookupFor
-import dev.showcode.ui.trackingLookupHint
+import dev.showcode.ui.onsite.trackingLookupText
 import dev.showcode.ui.inbox.ScreenTopBar
 import dev.showcode.ui.stageLabel
 import dev.showcode.ui.theme.AccentInk
@@ -88,10 +85,11 @@ import dev.showcode.ui.theme.environmentBackground
 fun ParcelDetailScreen(
     parcel: Parcel?,
     onBack: () -> Unit,
-    onOpenPlatform: (Platform) -> LaunchOutcome,
+    onOpenTaobao: (Parcel) -> LaunchOutcome,
     /** 演示态：交接动作不写剪贴板、不拉起外部 App，避免任何系统浮层。 */
     isDemo: Boolean = false,
 ) {
+    val context = LocalContext.current
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -108,8 +106,6 @@ fun ParcelDetailScreen(
             )
             return@Column
         }
-        val lookup = pickupLookupFor(parcel, isDemo)
-        val showSuffix = parcel.code.isNotBlank() && parcel.codeKind == CodeKind.SUFFIX
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -162,10 +158,21 @@ fun ParcelDetailScreen(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = trackingLookupHint(lookup, showSuffix = false),
+                        text = if (trackingLookupText(parcel) != null) {
+                            stringResource(R.string.onsite_no_code_taobao_hint)
+                        } else {
+                            stringResource(R.string.onsite_no_code_body)
+                        },
                         style = ShowCodeText.Meta,
                         color = InkMuted,
                     )
+                    if (trackingLookupText(parcel) != null) {
+                        Spacer(Modifier.height(4.dp))
+                        TrackingLookupBlock(
+                            parcel = parcel, onOpenTaobao = onOpenTaobao,
+                            context = context, isDemo = isDemo,
+                        )
+                    }
                 }
             } else {
                 Column {
@@ -191,18 +198,21 @@ fun ParcelDetailScreen(
                             color = InkMuted,
                         )
                     }
-                    if (showSuffix) {
+                    /* 后五位同样要交给淘宝；真取件码（PICKUP）不出现这两个入口。 */
+                    if (parcel.codeKind == CodeKind.SUFFIX && trackingLookupText(parcel) != null) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = trackingLookupHint(lookup, showSuffix = true),
+                            text = stringResource(R.string.onsite_no_code_taobao_hint),
                             style = ShowCodeText.Meta,
                             color = InkMuted,
                         )
+                        Spacer(Modifier.height(4.dp))
+                        TrackingLookupBlock(
+                            parcel = parcel, onOpenTaobao = onOpenTaobao,
+                            context = context, isDemo = isDemo,
+                        )
                     }
                 }
-            }
-            if (lookup != null) {
-                TrackingLookupBlock(lookup, onOpenPlatform, isDemo)
             }
 
             if (showsGoodsCard(parcel)) {
@@ -341,41 +351,42 @@ private fun GoodsCard(parcel: Parcel) {
 
 
 
+/**
+ * 详情页的两个淘宝交接动作。和现场模式同一套文案、同一个黑色主按钮/次级蓝，
+ * 只是这里左对齐、随滚动布局，不占满屏。
+ */
 @Composable
 private fun TrackingLookupBlock(
-    lookup: PickupLookup,
-    onOpenPlatform: (Platform) -> LaunchOutcome,
+    parcel: Parcel,
+    onOpenTaobao: (Parcel) -> LaunchOutcome,
+    context: android.content.Context,
     isDemo: Boolean = false,
 ) {
-    val context = LocalContext.current
     Column(modifier = Modifier.fillMaxWidth()) {
-        val platform = lookup.platform
-        if (platform != null) {
-            Row(
-                modifier = Modifier
-                    .background(Ink, ShowCodeShapes.Control)
-                    .clickable { if (!isDemo) performTrackingLookup(context, lookup, onOpenPlatform) }
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
-            ) {
-                Text(
-                    text = stringResource(R.string.onsite_lookup_open, platform.label),
-                    color = SurfaceCard,
-                    style = ShowCodeText.Button,
-                )
-            }
-        }
-        lookup.trackingNumber?.let { trackingNumber ->
+        Row(
+            modifier = Modifier
+                .background(Ink, ShowCodeShapes.Control)
+                .clickable { if (!isDemo) performTrackingLookup(context, parcel, onOpenTaobao) }
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+        ) {
             Text(
-                text = stringResource(R.string.onsite_copy_tracking),
-                modifier = Modifier
-                    .clickable {
-                        if (!isDemo) copyCode(context, trackingNumber, R.string.onsite_tracking_copied)
-                    }
-                    .padding(vertical = 12.dp),
-                style = ShowCodeText.Action,
-                color = AccentInk,
+                text = stringResource(R.string.onsite_query_taobao),
+                color = SurfaceCard,
+                style = ShowCodeText.Button,
             )
         }
+        Text(
+            text = stringResource(R.string.onsite_copy_tracking),
+            modifier = Modifier
+                .clickable {
+                    if (!isDemo) trackingLookupText(parcel)?.let {
+                        copyCode(context, it, R.string.onsite_tracking_copied)
+                    }
+                }
+                .padding(vertical = 12.dp),
+            style = ShowCodeText.Action,
+            color = AccentInk,
+        )
     }
 }
 

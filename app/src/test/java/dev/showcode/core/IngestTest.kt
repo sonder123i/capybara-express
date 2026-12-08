@@ -69,18 +69,17 @@ class IngestTest {
     }
 
     @Test
-    fun `短信指纹归一化正文并保留投递身份`() {
-        val a = messageFingerprint(msg("取件码 5-1-2277"))
-        val b = messageFingerprint(msg("取件码 5-1-2277 到了"))
+    fun `指纹认的是消息内容而不是它什么时候到的`() {
+        val a = messageFingerprint(Source.SMS, "10690123", "取件码 5-1-2277")
+        val b = messageFingerprint(Source.SMS, "10690123", "取件码 5-1-2277 到了")
         assertNotEquals(a, b)
         // 空白与全角差异不该产生第二个身份：同一条短信被两个通道抄出来略有不同
         assertEquals(
-            messageFingerprint(msg("取件码  5-1-2277\n").copy(sentAt = t0)),
-            messageFingerprint(msg("取件码　5-1-2277", at = t0 + 700).copy(sentAt = t0)),
+            messageFingerprint(Source.SMS, "10690123", "取件码  5-1-2277\n"),
+            messageFingerprint(Source.SMS, "10690123", "取件码　5-1-2277"),
         )
         // 通道要参与消息指纹：同一段文字由短信进来和由通知进来是两条不同的报道。
-        assertNotEquals(a, messageFingerprint(msg("取件码 5-1-2277", channel = Source.NOTIFICATION)))
-        assertNotEquals(a, messageFingerprint(msg("取件码 5-1-2277", at = t0 + hour)))
+        assertNotEquals(a, messageFingerprint(Source.NOTIFICATION, "10690123", "取件码 5-1-2277"))
     }
 
     // ---------- 第二道防线：不同消息报道同一件已取走的件 ----------
@@ -105,25 +104,13 @@ class IngestTest {
     @Test
     fun `取件码复用必须生成新卡而不是被已取的那条挡掉`() {
         val key = pointKey("XX小区驿站")
-        val recycled = msg(at = t0 + 30 * 24 * hour)
-        val fingerprint = messageFingerprint(recycled)
         val plan = planIngest(
-            message = recycled,
+            message = msg(at = t0 + 30 * 24 * hour),
             outcome = ParseOutcome.Parsed(listOf(parcel())),
-            fingerprint = fingerprint,
-            alreadySeen = fingerprint == messageFingerprint(msg()),
+            fingerprint = "fp2",
             existingParcels = table(("5-1-2277" to key) to existing(7, picked = true, receivedAt = t0, pickedAt = t0 + hour)),
         )
         assertEquals(ParcelAction.Insert(parcel(), key), plan.parcels.single())
-    }
-
-    @Test
-    fun `新短信同码同点但运单号不同 - 不覆盖旧件`() {
-        val key = pointKey("XX小区驿站")
-        val incoming = parcel(trackingNo = "465700000020382")
-        val old = existing(1, false, t0).copy(code = incoming.code, pointKey = key, trackingNo = "790400000087641")
-        val plan = planIngest(msg(), ParseOutcome.Parsed(listOf(incoming)), "fp", candidates = listOf(old))
-        assertEquals(ParcelAction.Insert(incoming, key), plan.parcels.single())
     }
 
     @Test

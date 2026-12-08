@@ -23,7 +23,7 @@ sealed interface AccountSyncAction {
         val pointKey: String,
         val pointName: String,
         val pointKind: PointKind,
-        /** 合并后的最终码，保留用户导入或短信提供的真实码。 */
+        /** 合并后的最终码；冲突时保留原值。 */
         val code: String,
         val codeKind: CodeKind,
         val stage: Stage,
@@ -52,9 +52,6 @@ enum class SkipReason {
 
     /** 还在运输/派送；没有到站就不进待取列表。 */
     NOT_AT_STATION,
-
-    /** 列表只给了订单号，而该订单已有多件，不能把订单级数据写到任意一件。 */
-    AMBIGUOUS_ORDER,
 }
 
 /** 还在走流程的订单状态。历史单（已签收/待评价/交易成功）绝不再当候选。 */
@@ -278,7 +275,7 @@ internal fun fallbackFetchedParcel(
  *
  * 身份键是完整运单号；只有老行自己也没有运单号（短信件）时才退到「码 + 点」——
  * 后五位（SUFFIX）只用于展示，绝不参与身份判定。
- * 红线：已取行一个字段都不动。已确认的真实码不会降级成尾号。
+ * 红线：已取行一个字段都不动；码冲突时保留原码；状态只升不降。
  */
 fun planAccountSync(
     fetched: List<FetchedParcel>,
@@ -296,41 +293,22 @@ fun planAccountSync(
     }
     val key = effectivePoint.takeIf { it.isNotBlank() }?.let(::pointKey)
 
-    val orderRows = existing.filter { row ->
-        !item.orderSn.isNullOrBlank() && row.orderSn == item.orderSn && row.accountId == item.accountId
-    }
-    if (item.trackingNo.isBlank() && orderRows.size > 1) {
-        return@map AccountSyncAction.Skip(item, SkipReason.AMBIGUOUS_ORDER)
-    }
     val matched = existing.firstOrNull { row ->
         !row.trackingNo.isNullOrBlank() && row.trackingNo == item.trackingNo
-    } ?: orderRows.singleOrNull { row ->
-        /* 同一订单可以分多件。订单号只用来连接缺少运单号的一侧。 */
-        when {
-            item.trackingNo.isBlank() -> true
-            !row.trackingNo.isNullOrBlank() -> false
-            item.platform == Platform.PDD && row.stage == Stage.AT_STATION &&
-                row.codeKind == CodeKind.PICKUP && row.code.isNotBlank() && row.pointKey.isNotBlank() ->
-                orderRows.size == 1 && acceptsPddStationRecheck(row, item)
-            else -> true
-        }
-    } ?: existing.singleOrNull { row ->
+    } ?: existing.firstOrNull { row ->
+        /* 详情没抓到、或平台只给订单号时，用订单号接上同一行，避免同一件裂成两张。 */
+        !item.orderSn.isNullOrBlank() && row.orderSn == item.orderSn &&
+            (row.accountId == item.accountId || row.source == Source.ACCOUNT)
+    } ?: existing.firstOrNull { row ->
         /* 后五位（CodeKind.SUFFIX）只用于展示，**不**参与身份判定：
            只有老行自己也没有运单号（短信件）时，才允许用「码 + 点」把两路报道接上。
            老行有运单号而这只不同 → 一定还是另一件，走插入，绝不并成一行。
            本行自己是 SUFFIX 时同样不参与：它没有完整运单号，无法证明与老行同件。 */
-        item.codeKind == CodeKind.PICKUP && row.codeKind == CodeKind.PICKUP &&
+        item.codeKind != CodeKind.SUFFIX &&
             row.trackingNo.isNullOrBlank() &&
-            (row.accountId == null || row.accountId == item.accountId) &&
-            (row.orderSn.isNullOrBlank() || row.orderSn == item.orderSn) &&
             item.code.isNotBlank() && key != null && row.code == item.code && row.pointKey == key
     }
 
-    if (item.platform == Platform.PDD && item.stage == Stage.DONE && matched != null &&
-        item.trackingNo.isBlank() &&
-        (orderRows.singleOrNull()?.id != matched.id || !acceptsPddStationRecheck(matched, item))) {
-        return@map AccountSyncAction.Skip(item, SkipReason.AMBIGUOUS_ORDER)
-    }
     if (matched != null) {
         if (matched.picked) {
             AccountSyncAction.Skip(item, SkipReason.ALREADY_PICKED)
@@ -380,15 +358,10 @@ private fun mergeExisting(
     old: Parcel,
     incomingKey: String?,
 ): AccountSyncAction {
-    val confirmedByTracking = item.trackingNo.isNotBlank() && old.trackingNo == item.trackingNo &&
-        old.source == Source.ACCOUNT && !item.fromListFallback
-    val useIncomingCode = item.code.isNotBlank() &&
-        (old.code.isBlank() || old.codeKind == CodeKind.NONE ||
-            (item.codeKind == CodeKind.PICKUP && (old.codeKind == CodeKind.SUFFIX || confirmedByTracking)))
-    val finalCode = if (useIncomingCode) item.code else old.code
+    val finalCode = if (old.code.isBlank() && item.code.isNotBlank()) item.code else old.code
     val finalKind = when {
-        useIncomingCode -> item.codeKind
         old.code.isNotBlank() -> old.codeKind
+        item.code.isNotBlank() -> item.codeKind
         else -> CodeKind.NONE
     }
     val markPicked = item.stage == Stage.DONE && item.explicitPickup
@@ -404,17 +377,15 @@ private fun mergeExisting(
     }
     /* 列表兜底没有运单号与承运商细节；拿它覆盖老行会把「顺丰速运 · SF…」降级成
        「快递 · 运单号待出」。这些字段只能由详情结果更新。 */
-    val incoming = item.copy(
-        trackingNo = item.trackingNo.ifBlank { old.trackingNo.orEmpty() },
-        orderSn = item.orderSn?.takeUnless { it.isBlank() } ?: old.orderSn,
-        lockerNo = if (old.lockerNo.isNullOrBlank() || confirmedByTracking) {
-            item.lockerNo?.takeUnless { it.isBlank() } ?: old.lockerNo
-        } else {
-            old.lockerNo
-        },
-        carrier = if (item.fromListFallback) old.carrier.ifBlank { item.carrier } else item.carrier,
-        raw = if (item.fromListFallback) old.raw.ifBlank { item.raw } else item.raw,
-    )
+    val incoming = if (item.fromListFallback) {
+        item.copy(
+            trackingNo = old.trackingNo?.takeUnless { it.isBlank() } ?: item.trackingNo,
+            carrier = old.carrier.ifBlank { item.carrier },
+            raw = old.raw.ifBlank { item.raw },
+        )
+    } else {
+        item
+    }
     /* 账号行的点名被清洗规则刷新时，pointKey 必须跟着换——
        否则同一个「示例大学示例校区驿站」会按旧 key 和新 key 裂成两张卡。 */
     val pointKey = if (old.source == Source.ACCOUNT && !item.pointName.isNullOrBlank() && incomingKey != null) {

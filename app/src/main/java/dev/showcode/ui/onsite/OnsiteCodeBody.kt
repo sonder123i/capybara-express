@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -64,7 +63,6 @@ import dev.showcode.core.Parcel
 import dev.showcode.core.Urgency
 import dev.showcode.ui.GoodsThumbnail
 import dev.showcode.ui.parcels.showsGoodsCard
-import dev.showcode.ui.trackingLookupHint
 import dev.showcode.ui.theme.AccentInk
 import dev.showcode.ui.theme.Hairline
 import dev.showcode.ui.theme.InkFaint
@@ -101,9 +99,8 @@ import kotlinx.coroutines.delay
  *    而扫码机要的恰好是那块最大最亮的自发光区域；家族感由渐变、墨阶与顶栏承担。
  */
 @Composable
-internal fun OnsiteCodeBody(
+fun OnsiteCodeBody(
     parcel: Parcel,
-    lookup: PickupLookup?,
     urgency: Urgency,
     lockerLabel: String,
     deadlineText: String?,
@@ -112,8 +109,8 @@ internal fun OnsiteCodeBody(
     onCopyCode: () -> Unit,
     /** 空码件的「复制快递单号」。为空时那一行不出现。 */
     onCopyTracking: (() -> Unit)? = null,
-    /** 打开已知平台的待取或订单页。 */
-    onOpenPlatform: (() -> Unit)? = null,
+    /** 空码件的「去淘宝查询」。为空时那一行不出现。 */
+    onQueryTaobao: (() -> Unit)? = null,
     /** 空码件的详情页入口。 */
     onOpenDetail: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
@@ -126,17 +123,16 @@ internal fun OnsiteCodeBody(
     if (parcel.code.isBlank()) {
         NoCodeBody(
             parcel = parcel,
-            lookup = lookup,
             onCopyTracking = onCopyTracking,
-            onOpenPlatform = onOpenPlatform,
+            onQueryTaobao = onQueryTaobao,
             onOpenDetail = onOpenDetail,
             modifier = modifier,
         )
         return
     }
 
-    val showSuffix = parcel.codeKind == CodeKind.SUFFIX
-    val hasLookupActions = showSuffix && (onCopyTracking != null || onOpenPlatform != null)
+    val tracking = trackingLookupText(parcel)
+    val hasLookupActions = parcel.codeKind == CodeKind.SUFFIX && tracking != null
 
     /* 复制成功的那 1.2 秒：提示变成「已复制 ✓」，并给一次轻震。 */
     var copied by remember(parcel.code) { mutableStateOf(false) }
@@ -248,23 +244,47 @@ internal fun OnsiteCodeBody(
                 }
             }
 
-            if (showSuffix) {
+            /* 单号后五位只是数字；真正能查到取件码的地方在淘宝。
+               大字仍然是主角，这一组动作放在码下方、字阶降一档。 */
+            if (hasLookupActions) {
                 Spacer(Modifier.height(16.dp))
                 Text(
-                    text = trackingLookupHint(lookup, showSuffix = true),
+                    text = stringResource(R.string.onsite_no_code_taobao_hint),
                     modifier = Modifier.graphicsLayer { alpha = chromeAlpha },
                     fontSize = 13.sp,
                     color = InkMuted,
                     textAlign = TextAlign.Center,
                 )
-                if (hasLookupActions) {
+                if (onCopyTracking != null && onQueryTaobao != null) {
                     Spacer(Modifier.height(10.dp))
-                    OnsiteLookupActions(
-                        lookup = lookup,
-                        onCopyTracking = onCopyTracking,
-                        onOpenPlatform = onOpenPlatform,
+                    Row(
                         modifier = Modifier.graphicsLayer { alpha = chromeAlpha },
-                    )
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    ) {
+                        CompactAction(
+                            label = stringResource(R.string.onsite_query_short),
+                            onClick = onQueryTaobao,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = AccentInk,
+                            )
+                        }
+                        CompactAction(
+                            label = stringResource(R.string.onsite_copy_short),
+                            onClick = onCopyTracking,
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_action_copy),
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = AccentInk,
+                            )
+                        }
+                    }
                 }
             }
 
@@ -481,14 +501,13 @@ private fun GoodsHeader(parcel: Parcel) {
  * 空码件的现场体。它不是「码框留白」，而是重排成：单号 → 怎么用 → 两个动作 → 详情。
  * 运单号可以露出来，因为它不是码，不能冒充码。
  *
- * 已有运单号时可复制。已知来源时可以打开平台订单，即使运单号还没有返回。
+ * 两个动作只在真有运单号时出现；有码件走不到这里（[OnsiteCodeBody] 已经在上游分叉）。
  */
 @Composable
 private fun NoCodeBody(
     parcel: Parcel,
-    lookup: PickupLookup?,
     onCopyTracking: (() -> Unit)?,
-    onOpenPlatform: (() -> Unit)?,
+    onQueryTaobao: (() -> Unit)?,
     onOpenDetail: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
@@ -519,7 +538,7 @@ private fun NoCodeBody(
             color = OnsiteInk,
             textAlign = TextAlign.Center,
         )
-        lookup?.trackingNumber?.let { tracking ->
+        trackingLookupText(parcel)?.let { tracking ->
             Spacer(Modifier.height(14.dp))
             Text(
                 text = "${stringResource(R.string.detail_tracking)} $tracking",
@@ -528,17 +547,44 @@ private fun NoCodeBody(
                 color = OnsiteInk,
                 textAlign = TextAlign.Center,
             )
-        }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = trackingLookupHint(lookup, showSuffix = false),
-            fontSize = 13.sp,
-            color = InkMuted,
-            textAlign = TextAlign.Center,
-        )
-        if (onCopyTracking != null || onOpenPlatform != null) {
-            Spacer(Modifier.height(16.dp))
-            OnsiteLookupActions(lookup, onCopyTracking, onOpenPlatform)
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = stringResource(R.string.onsite_no_code_taobao_hint),
+                fontSize = 13.sp,
+                color = InkMuted,
+                textAlign = TextAlign.Center,
+            )
+            if (onCopyTracking != null && onQueryTaobao != null) {
+                Spacer(Modifier.height(16.dp))
+                /* 与后五位那屏同一套收纳：一行图标 + 短词，主区只留单号和提示。 */
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                ) {
+                    CompactAction(
+                        label = stringResource(R.string.onsite_query_short),
+                        onClick = onQueryTaobao,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = AccentInk,
+                        )
+                    }
+                    CompactAction(
+                        label = stringResource(R.string.onsite_copy_short),
+                        onClick = onCopyTracking,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_action_copy),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = AccentInk,
+                        )
+                    }
+                }
+            }
         }
         if (onOpenDetail != null) {
             Spacer(Modifier.height(8.dp))
@@ -550,40 +596,6 @@ private fun NoCodeBody(
                 style = ShowCodeText.Action,
                 color = InkMuted,
             )
-        }
-    }
-}
-
-@Composable
-private fun OnsiteLookupActions(
-    lookup: PickupLookup?,
-    onCopyTracking: (() -> Unit)?,
-    onOpenPlatform: (() -> Unit)?,
-    modifier: Modifier = Modifier,
-) {
-    FlowRow(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(20.dp, Alignment.CenterHorizontally),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        val platform = lookup?.platform
-        if (platform != null && onOpenPlatform != null) {
-            CompactAction(
-                label = stringResource(R.string.onsite_lookup_open, platform.label),
-                onClick = onOpenPlatform,
-            ) {
-                Icon(Icons.Filled.Search, contentDescription = null, modifier = Modifier.size(16.dp), tint = AccentInk)
-            }
-        }
-        if (onCopyTracking != null) {
-            CompactAction(label = stringResource(R.string.onsite_copy_short), onClick = onCopyTracking) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_action_copy),
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = AccentInk,
-                )
-            }
         }
     }
 }
