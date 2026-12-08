@@ -32,6 +32,30 @@ class TraceParserTest {
         assertTrue(item?.explicitPickup == true)
     }
 
+    @Test
+    fun `物流状态标题属于它后面的时间戳`() {
+        val split = TraceParser.splitPage(
+            "物流服务\n已签收\n2026-11-18 19:53:23\n签收人：门口\n" +
+                "待取件 2026-11-16 10:01:30\n快件已送达驿站",
+        )
+        assertEquals("物流服务", split.header.trim())
+        assertTrue(split.traces[0].text.startsWith("已签收"))
+        assertFalse(split.traces[0].text.contains("待取件"))
+        assertTrue(split.traces[1].text.startsWith("待取件"))
+    }
+
+    @Test
+    fun `旧取出轨迹不能给最新普通签收补上明确取件证据`() {
+        val item = parse(
+            "已签收 2026-11-20 19:53:23 签收人：门口\n" +
+                "待取件 2026-11-19 10:01:30 快件已送达驿站，请及时取件。\n" +
+                "已取件 2026-11-18 10:01:30 快件已从【菜鸟驿站】取出。",
+        )
+
+        assertEquals(Stage.DONE, item?.stage)
+        assertFalse(requireNotNull(item).explicitPickup)
+    }
+
     private fun parse(text: String, tracking: String = "465700000020382") = TraceParser.parse(
         platform = Platform.PDD,
         accountId = "pdd",

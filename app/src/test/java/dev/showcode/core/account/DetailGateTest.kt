@@ -64,6 +64,34 @@ class DetailGateTest {
     }
 
     @Test
+    fun `拼多多旧件可在列表翻不到时分批复核并从上次进度继续`() {
+        val rows = (1L..7L).associate { id ->
+            val row = parcel(orderSn = "order-$id", lastSyncedAt = null).copy(id = id)
+            requireNotNull(row.orderSn) to listOf(row)
+        }
+        val excluded = setOf("order-4")
+        val first = pddStationRechecks(rows, excluded, 0, now, force = false, limit = 3)
+        assertEquals(listOf(1L, 2L, 3L), first.map { it.cursor })
+
+        // 即使第一轮详情都失败、库里一行没更新，第二轮也从后面开始。
+        val second = pddStationRechecks(rows, excluded, first.last().cursor, now, force = false, limit = 3)
+        assertEquals(listOf(5L, 6L, 7L), second.map { it.cursor })
+        val wrapped = pddStationRechecks(rows, excluded, second.last().cursor, now, force = false, limit = 3)
+        assertEquals(first, wrapped)
+    }
+
+    @Test
+    fun `拼多多拆单复核同一订单一次且保留两个运单可供匹配`() {
+        val first = parcel(lastSyncedAt = null)
+        val sibling = first.copy(id = 2, trackingNo = "TRACK-SIBLING")
+        val targets = pddStationRechecks(
+            mapOf(sn to listOf(sibling, first)), emptySet(), 0, now, force = false, limit = 3,
+        )
+        assertEquals(1, targets.size)
+        assertEquals(listOf(first, sibling), targets.single().parcels)
+    }
+
+    @Test
     fun `拼多多复核只接受同运单的明确取出或到站`() {
         val detail = requireNotNull(
             TraceParser.parse(

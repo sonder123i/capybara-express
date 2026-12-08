@@ -81,15 +81,14 @@ object AccountSyncEngine {
             return null
         }
         /* 拼多多即使强制同步也需要已知运单来复核列表状态不明的旧到站件。 */
-        val known = if (force && account.platform != Platform.PDD) {
+        val knownByOrder = if (force && account.platform != Platform.PDD) {
             emptyMap()
         } else {
             repository.parcelsForAccountSync(account.id)
                 .filter { !it.orderSn.isNullOrBlank() }
                 .groupBy { it.orderSn.orEmpty() }
-                .mapNotNull { (order, parcels) -> parcels.singleOrNull()?.let { order to it } }
-                .toMap()
         }
+        val known = knownByOrder.mapNotNull { (order, parcels) -> parcels.singleOrNull()?.let { order to it } }.toMap()
         perf?.mark("known_ready", account.platform.id, "known=${known.size}")
         /* 列表阶段先报出去：用户至少知道这 20 秒不是在等一个死界面。 */
         onProgress(SyncProgress.Orders)
@@ -108,6 +107,7 @@ object AccountSyncEngine {
                 accountId = account.id,
                 cookie = cookie,
                 known = known,
+                knownByOrder = knownByOrder,
                 force = force,
                 onProgress = onProgress,
                 onCookie = { refreshedCookie.set(it) },

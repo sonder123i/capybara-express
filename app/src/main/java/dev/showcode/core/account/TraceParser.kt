@@ -115,10 +115,14 @@ object TraceParser {
     /** 整页切分结果：第一个时间戳之前的顶部内容，以及按时间戳切开的一条条轨迹。 */
     internal data class PageSplit(val header: String, val traces: List<TraceEntry>)
 
+    private val TRACE_LABEL = Regex(
+        "(?<![\\p{IsHan}])(?:已签收|待取件|派件中|派送中|运输中|已揽收|已取件)\\s*$",
+    )
+
     /**
      * 把一段整页文本切成一条条轨迹。规则只用时间戳，不猜平台：
      *
-     * - 每条轨迹都从时间戳开始，到下一条时间戳前结束；
+     * - 每条轨迹从时间戳或紧邻的状态标题开始，到下一条轨迹前结束；
      *   如拼多多的 `已签收2026-10-20 10:19:12 您的快件已取出签收…`，
      *   或淘宝库内拼接文本的 `10-13 19:54 您的快件已暂存至…`。
      * - 第一个时间戳之前的那一段叫 header：
@@ -129,10 +133,16 @@ object TraceParser {
     internal fun splitPage(text: String): PageSplit {
         val hits = TRACE_TIME.findAll(text).toList()
         if (hits.isEmpty()) return PageSplit(text, emptyList())
-        val header = text.substring(0, hits.first().range.first)
+        val starts = hits.mapIndexed { i, match ->
+            val at = match.range.first
+            val searchStart = maxOf(at - 32, hits.getOrNull(i - 1)?.range?.last?.plus(1) ?: 0)
+            val label = TRACE_LABEL.find(text.substring(searchStart, at))
+            label?.let { searchStart + it.range.first } ?: at
+        }
+        val header = text.substring(0, starts.first())
         val traces = hits.mapIndexed { i, m ->
-            val end = if (i + 1 < hits.size) hits[i + 1].range.first else text.length
-            TraceEntry(text.substring(m.range.first, end).trim(), StageMachine.traceTimeMs(m.value))
+            val end = starts.getOrElse(i + 1) { text.length }
+            TraceEntry(text.substring(starts[i], end).trim(), StageMachine.traceTimeMs(m.value))
         }
         return PageSplit(header, traces)
     }
@@ -242,7 +252,8 @@ object TraceParser {
         val head = raw.take(1200)
         /* 轨迹按时间/单调规则判；订单列表的状态只是汇总：
            它说「交易成功 / 已签收」时可以提前归档，但它说「物流派件中」时不许盖住更新的「完成取件」。 */
-        val traceStage = StageMachine.stageFromTraces(traces)
+        val tracePick = StageMachine.pickStage(traces)
+        val traceStage = tracePick.stage
         val statusStage = StageMachine.stageOfTrace(summary)
         /* 订单摘要只是汇总：它可以补上轨迹缺失的终态，也可以压过更早的派送/运输，
            但**不能单独覆盖一条更新的到站轨迹**。摘要说「已签收」而轨迹说「已放入驿站待取」时，
@@ -260,12 +271,9 @@ object TraceParser {
             ?: CARRIER.find(raw)?.groupValues?.getOrNull(1)
             ?: "快递"
         val lockerNo = LOCKER.find(head)?.groupValues?.getOrNull(1)?.trim()
-        /* 只有真正判成完成态才算「明确取件」。旧轨迹里出现「已取出」但最新轨迹仍是待取件时，
-           不能把 explicitPickup 置真——否则合并层会以为这件已经取走了。
-           词表只在 StageMachine 里有一份：祈使句在那里归 AT_STATION，不会再被当成已取。 */
+        /* 用实际参与阶段判定的轨迹做证据，旧的取出事件不能给更新的普通签收补证明。 */
         val explicit = stage == Stage.DONE &&
-            (traces.any { StageMachine.isExplicitPickup(it.text) } ||
-                StageMachine.isExplicitPickup(summary))
+            (tracePick.explicitPickup || StageMachine.isExplicitPickup(summary))
 
         val explicitCode = PICKUP_CODE.find(head)?.groupValues?.getOrNull(1)
         val (code, kind) = when {

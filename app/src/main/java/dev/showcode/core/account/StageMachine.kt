@@ -137,6 +137,7 @@ object StageMachine {
         val index: Int? = null,
         val at: Long? = null,
         val reason: String,
+        val explicitPickup: Boolean = false,
     )
 
     /**
@@ -176,7 +177,7 @@ object StageMachine {
                     } else {
                         "前 $i 条认不出，回退到第 ${i + 1} 条（时间 ${entry.at}）"
                     }
-                    return StagePick(stage, i + 1, entry.at, reason)
+                    return StagePick(stage, i + 1, entry.at, reason, isExplicitPickup(entry.text))
                 }
             }
             return StagePick(
@@ -188,7 +189,7 @@ object StageMachine {
         }
 
         if (usable.any { isExplicitPickup(it.text) }) {
-            return StagePick(Stage.DONE, reason = "无时间戳：存在明确取件")
+            return StagePick(Stage.DONE, reason = "无时间戳：存在明确取件", explicitPickup = true)
         }
 
         val recognized = usable.map { stageOfTrace(it.text) }.filter { it != Stage.UNKNOWN }

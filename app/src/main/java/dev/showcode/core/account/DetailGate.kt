@@ -53,6 +53,28 @@ internal fun acceptsPddStationRecheck(parcel: Parcel, detail: FetchedParcel): Bo
     !detail.fromListFallback && detail.trackingNo.isNotBlank() && detail.trackingNo == parcel.trackingNo &&
         (detail.stage == Stage.AT_STATION || (detail.stage == Stage.DONE && detail.explicitPickup))
 
+internal data class PddStationRecheck(val orderSn: String, val parcels: List<Parcel>) {
+    val cursor: Long get() = parcels.first().id
+}
+
+/** 按本地行号轮换，即使某个详情持续打不开，也能继续核对后面的件。 */
+internal fun pddStationRechecks(
+    knownByOrder: Map<String, List<Parcel>>,
+    excludedOrders: Set<String>,
+    afterId: Long,
+    now: Long,
+    force: Boolean,
+    limit: Int,
+): List<PddStationRecheck> = knownByOrder.asSequence()
+    .filter { (order, _) -> order !in excludedOrders }
+    .mapNotNull { (order, parcels) ->
+        val eligible = parcels.filter { needsPddStationRecheck(it, now, force) }.sortedBy { it.id }
+        eligible.takeIf { it.isNotEmpty() }?.let { PddStationRecheck(order, it) }
+    }
+    .sortedWith(compareBy({ it.cursor <= afterId }, { it.cursor }))
+    .take(limit)
+    .toList()
+
 /**
  * 这次还要不要为 [orderSn] 抓详情。
  *
